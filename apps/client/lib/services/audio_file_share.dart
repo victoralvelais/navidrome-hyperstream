@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -273,4 +274,52 @@ String _safeName(String value) {
   }
   final result = name.toString().replaceAll(RegExp(r'^\.+|[. ]+$'), '');
   return result.isEmpty ? 'Audio' : result;
+}
+
+/// Names a downloaded file by the format its bytes actually contain, so an
+/// external provider's guessed MIME type never mislabels a shared recording.
+/// Unrecognized content keeps its existing name.
+Future<File> matchAudioExtension(File file) async {
+  final header = <int>[];
+  await for (final chunk in file.openRead(0, 64)) {
+    header.addAll(chunk);
+  }
+  final suffix = audioSuffixFromHeader(header);
+  if (suffix == null) return file;
+  final path = file.path;
+  final dot = path.lastIndexOf('.');
+  // Either separator may appear on Windows; a dot in a directory name is not
+  // an extension.
+  final slash = math.max(path.lastIndexOf('/'), path.lastIndexOf(r'\'));
+  final stem = dot > slash ? path.substring(0, dot) : path;
+  if (path.toLowerCase() == '$stem.$suffix'.toLowerCase()) return file;
+  return file.rename('$stem.$suffix');
+}
+
+@visibleForTesting
+String? audioSuffixFromHeader(List<int> bytes) {
+  bool at(int offset, String ascii) =>
+      bytes.length >= offset + ascii.length &&
+      ascii.codeUnits.indexed.every((e) => bytes[offset + e.$1] == e.$2);
+  if (at(0, 'fLaC')) return 'flac';
+  if (at(0, 'OggS')) {
+    return bytes.length >= 36 && at(28, 'OpusHead') ? 'opus' : 'ogg';
+  }
+  if (at(4, 'ftyp')) return 'm4a';
+  if (at(0, 'RIFF') && at(8, 'WAVE')) return 'wav';
+  if (at(0, 'FORM') && (at(8, 'AIFF') || at(8, 'AIFC'))) return 'aiff';
+  if (bytes.length >= 4 &&
+      bytes[0] == 0x1A &&
+      bytes[1] == 0x45 &&
+      bytes[2] == 0xDF &&
+      bytes[3] == 0xA3) {
+    return String.fromCharCodes(bytes).contains('webm') ? 'webm' : 'mka';
+  }
+  if (at(0, 'ID3')) return 'mp3';
+  if (bytes.length >= 2 && bytes[0] == 0xFF) {
+    // ADTS AAC uses layer bits 00; MPEG audio frames use a non-zero layer.
+    if ((bytes[1] & 0xF6) == 0xF0) return 'aac';
+    if ((bytes[1] & 0xE0) == 0xE0) return 'mp3';
+  }
+  return null;
 }

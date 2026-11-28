@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:audio_service/audio_service.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -22,6 +23,7 @@ import '../library/cover_art.dart';
 import 'volume_button.dart';
 import 'playback_settings_group.dart';
 import 'player_actions.dart';
+import 'audio_share_dialog.dart';
 import '../../widgets/glass_overlays.dart';
 import '../../widgets/edge_back_gesture.dart';
 import '../playlists/playlist_dialogs.dart';

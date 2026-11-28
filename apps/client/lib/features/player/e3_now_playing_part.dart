@@ -97,29 +97,111 @@ class _NowPlayingState extends State<_NowPlaying> {
     }
   }
 
+  /// Null when this device and track can hand a genuine audio file to the
+  /// system share sheet; otherwise an honest reason that it cannot.
+  String? _audioShareIssue(Track? track) {
+    if (track == null) return 'Nothing is playing';
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS) {
+      return 'Available on iPhone and iPad';
+    }
+    final source = track.source;
+    if (source != null && !source.available) {
+      return 'This recording is unavailable from its source';
+    }
+    return null;
+  }
+
+  String _audioShareSource(Track track) => track.source == null
+      ? 'Original file from your library'
+      : 'File from ${musicSourceName(track.source!.sourceId)}';
+
+  Future<void> _shareAudio(Track track) async {
+    if (_sharing) return;
+    _sharing = true;
+    try {
+      await shareSourceAudioFile(context, widget.client, track);
+    } on NavidromeException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(error.message)));
+      }
+    } on Object {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not share this audio file. Try again.'),
+          ),
+        );
+      }
+    } finally {
+      _sharing = false;
+    }
+  }
+
   Future<void> _more(BuildContext playerContext) async {
+    Track? shareTrack;
     final action = await showGlassSheet<String>(
       context: playerContext,
       useSafeArea: true,
-      builder: (context) => FractionallySizedBox(
-        heightFactor: .85,
+      builder: (context) => ConstrainedBox(
+        // Size to content; scroll only when the content outgrows the screen.
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * .85,
+        ),
         child: _PlaybackView(
           playback: playback,
           builder: (context, item, state) {
             final track = playback.trackAt(state.queueIndex ?? -1);
+            final audioIssue = _audioShareIssue(track);
+            final theme = Theme.of(context);
+            Widget section(String label) => Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
+              child: Semantics(
+                header: true,
+                child: Text(
+                  label,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: Colors.white70,
+                    letterSpacing: .4,
+                  ),
+                ),
+              ),
+            );
+            Widget tile({
+              Key? key,
+              required IconData icon,
+              required String title,
+              Widget? subtitle,
+              Widget? trailing,
+              VoidCallback? onTap,
+            }) => ListTile(
+              key: key,
+              dense: true,
+              visualDensity: VisualDensity.compact,
+              minTileHeight: 48,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              leading: AppIcon(icon, size: 22),
+              title: Text(title),
+              subtitle: subtitle,
+              trailing: trailing,
+              onTap: onTap,
+            );
             return SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(8, 0, 8, 24),
+              padding: const EdgeInsets.fromLTRB(4, 0, 4, 12),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    padding: const EdgeInsets.only(left: 16),
                     child: Row(
                       children: [
                         Expanded(
                           child: Text(
                             'Playback & song',
-                            style: Theme.of(context).textTheme.titleLarge,
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
                         IconButton(
@@ -130,13 +212,13 @@ class _NowPlayingState extends State<_NowPlaying> {
                       ],
                     ),
                   ),
-                  TempoControls(playback: playback),
-                  const Divider(indent: 16, endIndent: 16),
+                  TempoControls(playback: playback, compact: true),
+                  const Divider(height: 8, indent: 16, endIndent: 16),
                   ValueListenableBuilder<SleepTimerState?>(
                     valueListenable: playback.sleepTimer,
-                    builder: (context, timer, _) => ListTile(
-                      leading: const AppIcon(Icons.bedtime_outlined),
-                      title: const Text('Sleep timer'),
+                    builder: (context, timer, _) => tile(
+                      icon: Icons.bedtime_outlined,
+                      title: 'Sleep timer',
                       subtitle: timer == null
                           ? const Text('Off')
                           : _SleepStatus(playback: playback),
@@ -146,8 +228,9 @@ class _NowPlayingState extends State<_NowPlaying> {
                     ),
                   ),
                   if (track != null)
-                    ListTile(
-                      title: const Text('Save to remote folder'),
+                    tile(
+                      icon: Icons.drive_folder_upload_outlined,
+                      title: 'Save to remote folder',
                       subtitle: Text(
                         track.source == null
                             ? 'Send this library song'
@@ -169,31 +252,50 @@ class _NowPlayingState extends State<_NowPlaying> {
                               ),
                             ),
                     ),
+                  section('Share'),
+                  // Primary: the actual recording. Secondary: a picture only.
+                  tile(
+                    key: const ValueKey('share-audio-file'),
+                    icon: Icons.ios_share_rounded,
+                    title: 'Share audio file',
+                    subtitle: Text(audioIssue ?? _audioShareSource(track!)),
+                    onTap: audioIssue != null
+                        ? null
+                        : () {
+                            shareTrack = track;
+                            Navigator.pop(context, 'audio');
+                          },
+                  ),
                   if (PlayerSnapshot.supported)
-                    ListTile(
-                      leading: const AppIcon(Icons.ios_share_rounded),
-                      title: const Text('Share snapshot'),
-                      subtitle: const Text('Artwork and song title'),
+                    tile(
+                      key: const ValueKey('share-cover-image'),
+                      icon: Icons.image_outlined,
+                      title: 'Share cover image',
+                      subtitle: const Text(
+                        'Picture of the artwork and title · no audio',
+                      ),
                       onTap: item == null
                           ? null
                           : () => Navigator.pop(context, 'snapshot'),
                     ),
+                  section('More'),
                   if (widget.showCamera && CameraService.supported)
-                    ListTile(
-                      leading: const AppIcon(Icons.photo_camera_outlined),
-                      title: const Text('Camera'),
+                    tile(
+                      icon: Icons.photo_camera_outlined,
+                      title: 'Camera',
                       onTap: () => Navigator.pop(context, 'camera'),
                     ),
                   if (track != null &&
                       track.source == null &&
                       widget.collections != null)
-                    ListTile(
-                      title: const Text('Song actions'),
+                    tile(
+                      icon: Icons.library_music_outlined,
+                      title: 'Song actions',
                       trailing: _actions(track),
                     ),
-                  ListTile(
-                    leading: const AppIcon(Icons.info_outline_rounded),
-                    title: const Text('Playback details'),
+                  tile(
+                    icon: Icons.info_outline_rounded,
+                    title: 'Playback details',
                     onTap: () => _showPlaybackDiagnostics(context, playback),
                   ),
                 ],
@@ -204,7 +306,9 @@ class _NowPlayingState extends State<_NowPlaying> {
       ),
     );
     if (!mounted) return;
-    if (action == 'snapshot') {
+    if (action == 'audio' && shareTrack != null) {
+      await _shareAudio(shareTrack!);
+    } else if (action == 'snapshot') {
       await _snapshot();
     } else if (action == 'camera') {
       await Navigator.of(context).push(
@@ -364,14 +468,19 @@ class _NowPlayingState extends State<_NowPlaying> {
                       favorite: favorite,
                     ),
                   );
+                  // One compact group with fixed rhythm. Spare height is split
+                  // evenly above and below it, so tall phones no longer open
+                  // large gaps between rows and the art keeps clear space.
                   Widget controls(double minHeight) => ConstrainedBox(
                     constraints: BoxConstraints(minHeight: minHeight),
                     child: Padding(
                       padding: const EdgeInsets.fromLTRB(22, 8, 22, 0),
                       child: Column(
-                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                        mainAxisAlignment: MainAxisAlignment.center,
                         mainAxisSize: MainAxisSize.min,
                         children: [
+                          _utilityRow(context, item),
+                          const SizedBox(height: 10),
                           _E3SeekBar(
                             key: ValueKey(item?.id),
                             playback: playback,
@@ -380,9 +489,9 @@ class _NowPlayingState extends State<_NowPlaying> {
                             palette: palette,
                             running: running,
                           ),
-                          const SizedBox(height: 12),
+                          const SizedBox(height: 6),
                           _transport(state, item, palette, running),
-                          const SizedBox(height: 14),
+                          const SizedBox(height: 16),
                           _bottomBar(context, state, palette),
                           _PlayerErrors(playback: playback, state: state),
                         ],
@@ -401,7 +510,7 @@ class _NowPlayingState extends State<_NowPlaying> {
                         ),
                         child: Padding(
                           padding: EdgeInsets.only(
-                            top: MediaQuery.paddingOf(context).top + 66,
+                            top: MediaQuery.paddingOf(context).top + 24,
                             bottom: bottom,
                           ),
                           child: Row(
@@ -437,68 +546,63 @@ class _NowPlayingState extends State<_NowPlaying> {
                   );
                 },
               ),
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: SafeArea(
-                  bottom: false,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
-                    child: Row(
-                      children: [
-                        GlassSurface(
-                          child: IconButton(
-                            tooltip: 'Close player',
-                            onPressed: () => Navigator.pop(context),
-                            icon: const AppIcon(
-                              Icons.keyboard_arrow_down_rounded,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Center(
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 300),
-                              child: GlassSurface(
-                                radius: 18,
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                    vertical: 8,
-                                  ),
-                                  child: DefaultTextStyle(
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelSmall!
-                                        .copyWith(color: Colors.white),
-                                    child: _AudioDetails(item: item),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        GlassSurface(
-                          child: IconButton(
-                            tooltip: 'Show queue',
-                            onPressed: () => _queue(context),
-                            icon: const AppIcon(Icons.queue_music_rounded),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
             ],
           ),
         ),
       ),
     );
   }
+
+  /// Collapse, the playing source with its quality, and Queue. These sit
+  /// with the other controls so the artwork stays unobstructed.
+  Widget _utilityRow(BuildContext context, MediaItem? item) => Row(
+    children: [
+      GlassSurface(
+        child: IconButton(
+          tooltip: 'Close player',
+          constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+          onPressed: () => Navigator.pop(context),
+          icon: const AppIcon(Icons.keyboard_arrow_down_rounded),
+        ),
+      ),
+      const SizedBox(width: 10),
+      Expanded(
+        child: Center(
+          child: item == null
+              ? const SizedBox.shrink()
+              : ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    maxWidth: 300,
+                    minHeight: 36,
+                  ),
+                  child: GlassSurface(
+                    radius: 18,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      child: DefaultTextStyle(
+                        style: Theme.of(context).textTheme.labelSmall!
+                            .copyWith(color: Colors.white),
+                        child: _AudioDetails(item: item),
+                      ),
+                    ),
+                  ),
+                ),
+        ),
+      ),
+      const SizedBox(width: 10),
+      GlassSurface(
+        child: IconButton(
+          tooltip: 'Show queue',
+          constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+          onPressed: () => _queue(context),
+          icon: const AppIcon(Icons.queue_music_rounded),
+        ),
+      ),
+    ],
+  );
 
   Widget _transport(
     PlaybackState state,
@@ -678,9 +782,11 @@ class _E3Cover extends StatelessWidget {
       ),
     );
     final scaler = MediaQuery.textScalerOf(context);
+    // No controls float over the art any more; reserve only the status bar
+    // plus a little air so large text never pushes the title under it.
     final height =
         (MediaQuery.paddingOf(context).top +
-                60 +
+                24 +
                 scaler.scale(42) * 2.1 +
                 scaler.scale(15) * 2 +
                 38)
@@ -732,12 +838,15 @@ class _E3Cover extends StatelessWidget {
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
+                // A light top scrim keeps the status bar legible over bright
+                // artwork without darkening the art itself.
                 colors: [
-                  Color(0x18000000),
+                  Color(0x40000000),
+                  Colors.transparent,
                   Colors.transparent,
                   Color(0xBF000000),
                 ],
-                stops: [0, .35, 1],
+                stops: [0, .14, .38, 1],
               ),
             ),
           ),

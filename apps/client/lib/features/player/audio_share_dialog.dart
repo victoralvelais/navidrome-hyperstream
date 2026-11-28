@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 
 import '../../models/library.dart';
 import '../../services/audio_file_share.dart';
+import '../../services/music_provider.dart';
+import '../../services/music_sources.dart';
 import '../../services/navidrome_client.dart';
 import '../../widgets/glass_overlays.dart';
 
@@ -39,6 +41,45 @@ Future<void> shareAudioFile(
   }
 }
 
+/// Shares the genuine file an enabled external provider delivers, through the
+/// same acquisition path used by Save to remote folder. Nothing is transcoded,
+/// and an unavailable recording or disabled provider fails with its message.
+Future<void> shareSourceAudioFile(
+  BuildContext context,
+  NavidromeClient client,
+  Track track, {
+  MusicSources? sources,
+}) async {
+  final reference = track.source;
+  if (reference == null) return shareAudioFile(context, client, track);
+  if (!reference.available) {
+    throw const NavidromeException(
+      'This recording is unavailable from its source, so there is no audio file to share.',
+    );
+  }
+  final MusicProvider provider;
+  try {
+    provider = (sources ?? MusicSources.instance).provider(reference);
+  } on SourceException catch (error) {
+    throw NavidromeException(error.message);
+  }
+  try {
+    await shareAudioFile(
+      context,
+      client,
+      track,
+      transfer: AudioFileShare(
+        client: client,
+        track: track,
+        download: (abort) => provider.download(reference, abort),
+        processFile: matchAudioExtension,
+      ),
+    );
+  } finally {
+    provider.close();
+  }
+}
+
 class _PrepareAudioShare extends StatefulWidget {
   const _PrepareAudioShare({required this.export});
   final AudioFileShare export;
@@ -68,6 +109,11 @@ class _PrepareAudioShareState extends State<_PrepareAudioShare> {
     } on NavidromeException catch (error) {
       if (mounted && ModalRoute.of(context)?.isCurrent == true) {
         Navigator.pop(context, error);
+      }
+    } on SourceException catch (error) {
+      // External providers report their own sanitized failure messages.
+      if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.pop(context, NavidromeException(error.message));
       }
     }
   }

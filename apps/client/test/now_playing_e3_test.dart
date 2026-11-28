@@ -109,21 +109,70 @@ void main() {
     (const Size(1024, 700), 1.0),
     (const Size(320, 568), 2.0),
   ]) {
-    testWidgets('now playing fits ${size.width} × ${size.height} at $scale×', (
-      tester,
-    ) async {
-      await _openPlayer(tester, size: size, scale: scale);
-      expect(_inside(find.text(_tracks.first.title)), findsOneWidget);
-      final pause = _inside(find.byTooltip('Pause'));
-      await tester.ensureVisible(pause);
-      await _transition(tester);
-      expect(pause.hitTestable(), findsOneWidget);
-      expect(
-        tester.widget<AuroraBackground>(find.byType(AuroraBackground)).running,
-        isFalse,
-      );
-      expect(tester.takeException(), isNull);
-    });
+    testWidgets(
+      'now playing and More fit ${size.width} × ${size.height} at $scale×',
+      (tester) async {
+        await _openPlayer(tester, size: size, scale: scale);
+        final title = _inside(find.text(_tracks.first.title));
+        final collapse = _inside(find.byTooltip('Close player'));
+        final queue = _inside(find.byTooltip('Show queue'));
+        final source = _inside(find.textContaining('Navidrome'));
+        final pause = _inside(find.byTooltip('Pause'));
+        expect(title, findsOneWidget);
+        expect(source, findsOneWidget);
+        final rowY = tester.getCenter(collapse).dy;
+        expect(tester.getCenter(queue).dy, rowY);
+        expect(tester.getCenter(source).dy, closeTo(rowY, 1));
+        expect(
+          tester.getCenter(source).dx,
+          greaterThan(tester.getCenter(collapse).dx),
+        );
+        expect(
+          tester.getCenter(queue).dx,
+          greaterThan(tester.getCenter(source).dx),
+        );
+        expect(rowY, lessThan(tester.getCenter(pause).dy));
+        if (size.width < 600) {
+          expect(rowY, greaterThan(tester.getBottomLeft(title).dy));
+        }
+        await tester.ensureVisible(collapse);
+        await _transition(tester);
+        expect(collapse.hitTestable(), findsOneWidget);
+        expect(queue.hitTestable(), findsOneWidget);
+        await tester.ensureVisible(pause);
+        await _transition(tester);
+        expect(pause.hitTestable(), findsOneWidget);
+        expect(
+          tester
+              .widget<AuroraBackground>(find.byType(AuroraBackground))
+              .running,
+          isFalse,
+        );
+
+        final more = _inside(find.byTooltip('More playback options'));
+        await tester.ensureVisible(more);
+        await _transition(tester);
+        expect(more.hitTestable(), findsOneWidget);
+        await tester.tap(more);
+        await _transition(tester);
+        final audio = find.byKey(const ValueKey('share-audio-file'));
+        final cover = find.byKey(const ValueKey('share-cover-image'));
+        expect(tester.widget<ListTile>(audio).onTap, isNotNull);
+        expect(tester.widget<ListTile>(cover).onTap, isNotNull);
+        expect(
+          tester.getTopLeft(audio).dy,
+          lessThan(tester.getTopLeft(cover).dy),
+        );
+        expect(find.text('Original file from your library'), findsOneWidget);
+        expect(find.textContaining('no audio'), findsOneWidget);
+        for (final action in [audio, cover, find.text('Playback details')]) {
+          await tester.ensureVisible(action);
+          await _transition(tester);
+          expect(action.hitTestable(), findsOneWidget);
+        }
+      },
+      variant: TargetPlatformVariant({TargetPlatform.iOS}),
+    );
   }
 
   testWidgets('playback controls reach the player and pause album motion', (
@@ -201,11 +250,15 @@ void main() {
     for (final label in [
       'Sleep timer',
       'Save to remote folder',
-      'Share snapshot',
+      'Share audio file',
+      'Share cover image',
       'Playback details',
     ]) {
       expect(find.text(label), findsOneWidget);
     }
+    final audio = find.byKey(const ValueKey('share-audio-file'));
+    expect(tester.widget<ListTile>(audio).onTap, isNull);
+    expect(find.text('Available on iPhone and iPad'), findsOneWidget);
     final sleep = find.text('Sleep timer');
     await tester.ensureVisible(sleep);
     await tester.tap(sleep);
