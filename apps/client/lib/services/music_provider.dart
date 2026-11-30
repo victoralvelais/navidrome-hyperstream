@@ -196,6 +196,7 @@ class MonochromeProvider implements MusicProvider {
       title: data['title'] as String,
       artist: _artist(data),
       album: album?.title ?? data['albumTitle'] as String? ?? '',
+      albumArtist: album?.artist,
       duration: Duration(
         milliseconds: (data['duration'] as num?)?.round() ?? 0,
       ),

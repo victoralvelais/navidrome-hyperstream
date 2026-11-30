@@ -1,3 +1,4 @@
+import '../../widgets/search_field_icon.dart';
 import 'package:hyperstream_client/widgets/app_icon.dart';
 
 import 'dart:async';
@@ -48,6 +49,7 @@ class ExternalMusicPage extends StatefulWidget {
 class _ExternalMusicPageState extends State<ExternalMusicPage> {
   late final MusicSources sources = widget.sources ?? MusicSources.instance;
   final query = TextEditingController();
+  final _searchFocus = FocusNode();
   MusicProvider? provider;
   OnlineSearch? search;
   String? sourceSignature;
@@ -203,6 +205,7 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
     sources.removeListener(_sourceChanged);
     debounce?.cancel();
     _stopSearch();
+    _searchFocus.dispose();
     query.dispose();
     provider?.close();
     super.dispose();
@@ -485,6 +488,8 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
                       radius: 28,
                       child: TextField(
                         controller: query,
+                        focusNode: _searchFocus,
+                        onTapOutside: (_) => _searchFocus.unfocus(),
                         onChanged: _changed,
                         onSubmitted: (_) {
                           FocusScope.of(context).unfocus();
@@ -494,7 +499,7 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
                         textInputAction: TextInputAction.search,
                         decoration: InputDecoration(
                           hintText: 'Search or paste a playlist link',
-                          prefixIcon: const AppIcon(Icons.search_rounded),
+                          prefixIcon: SearchFieldIcon(_searchFocus),
                           filled: false,
                           border: InputBorder.none,
                           enabledBorder: InputBorder.none,

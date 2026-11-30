@@ -1,3 +1,4 @@
+import '../../widgets/search_field_icon.dart';
 import 'package:hyperstream_client/widgets/app_icon.dart';
 
 import 'dart:async';
@@ -51,6 +52,7 @@ class LibrarySearch extends StatefulWidget {
 class _LibrarySearchState extends State<LibrarySearch> {
   static const _pageSize = 20;
   final _controller = TextEditingController();
+  final _searchFocus = FocusNode();
   // Keep the editor (including focus/selection) when discovery becomes results.
   final _headerKey = GlobalKey();
   final _scroll = ScrollController();
@@ -208,6 +210,7 @@ class _LibrarySearchState extends State<LibrarySearch> {
   @override
   void dispose() {
     _debounce?.cancel();
+    _searchFocus.dispose();
     _controller.dispose();
     _scroll.dispose();
     super.dispose();
@@ -258,6 +261,8 @@ class _LibrarySearchState extends State<LibrarySearch> {
                           : 'Search your library',
                       child: TextField(
                         controller: _controller,
+                        focusNode: _searchFocus,
+                        onTapOutside: (_) => _searchFocus.unfocus(),
                         onChanged: _changed,
                         onSubmitted: (_) => _submit(),
                         textInputAction: TextInputAction.search,
@@ -282,10 +287,7 @@ class _LibrarySearchState extends State<LibrarySearch> {
                           border: InputBorder.none,
                           enabledBorder: InputBorder.none,
                           focusedBorder: InputBorder.none,
-                          prefixIcon: const AppIcon(
-                            Icons.search_rounded,
-                            size: 22,
-                          ),
+                          prefixIcon: SearchFieldIcon(_searchFocus, size: 22),
                           suffixIconConstraints: const BoxConstraints(
                             minWidth: 44,
                             minHeight: 44,

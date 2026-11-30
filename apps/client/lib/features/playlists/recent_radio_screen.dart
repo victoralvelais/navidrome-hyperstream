@@ -11,6 +11,7 @@ import '../../widgets/pull_to_refresh.dart';
 import '../../widgets/floating_chrome.dart';
 import '../../widgets/library_sync_status.dart';
 import '../library/cover_art.dart';
+import 'playlist_mix_editor.dart';
 
 class RecentRadioScreen extends StatefulWidget {
   const RecentRadioScreen({
@@ -39,8 +40,9 @@ class _RecentRadioScreenState extends State<RecentRadioScreen> {
 
   void _play(RadioPreview preview, [int index = 0, bool shuffle = false]) =>
       unawaited(
-        widget.playback.playAlbum(
+        widget.playback.playGeneratedPlaylist(
           widget.radio.client,
+          'radio/recent',
           preview.matches.map((match) => match.track).toList(),
           index,
           shuffle: shuffle,
@@ -82,6 +84,11 @@ class _RecentRadioScreenState extends State<RecentRadioScreen> {
                       onShuffle: preview == null || preview.matches.isEmpty
                           ? null
                           : () => _play(preview, 0, true),
+                    ),
+                    PlaylistConnectionsSwitch(
+                      client: radio.client,
+                      store: widget.playback.mixStore,
+                      mixKey: 'radio/recent',
                     ),
                     const SizedBox(height: 16),
                     if (!widget.playback.preferences.reportListens)

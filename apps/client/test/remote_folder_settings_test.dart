@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hyperstream_client/app_theme.dart';
 import 'package:hyperstream_client/features/settings/remote_folder_settings.dart';
 import 'package:hyperstream_client/services/remote_folder.dart';
+import 'package:hyperstream_client/services/remote_music_layout.dart';
 
 import 'remote_folder_test.dart'
     show MemoryRemoteStore, MemoryRemoteFs, destination;
@@ -72,6 +73,41 @@ Future<void> main() async {
       'MaterialIcons',
     )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
   }
+
+  testWidgets('layout selection rolls back after storage fails', (
+    tester,
+  ) async {
+    final store = MemoryRemoteStore()
+      ..failWrite = true
+      ..value = RemoteFolderConfig.forDestination(destination());
+    final remote = RemoteFolders(
+      store: store,
+      connect: (_) async => MemoryRemoteFs(),
+      listShares: fakeShares,
+    );
+    addTearDown(remote.dispose);
+    await mount(tester, remote);
+
+    const defaultLabel = 'Album artist / Album (default)';
+    const defaultPreview = 'Example: Album Artist / Album / Song.mp3';
+    await tap(tester, defaultLabel);
+    await tap(tester, 'No folders');
+
+    expect(remote.layout, RemoteMusicLayout.defaultLayout);
+    expect(store.value!.layout, RemoteMusicLayout.defaultLayout);
+    expect(find.text(defaultPreview), findsOneWidget);
+    expect(find.text(defaultLabel).hitTestable(), findsOneWidget);
+    expect(find.text('Secure storage unavailable.'), findsOneWidget);
+
+    store.failWrite = false;
+    await tap(tester, defaultLabel);
+    await tap(tester, 'No folders');
+    expect(remote.layout, RemoteMusicLayout.flat);
+    expect(store.value!.layout, RemoteMusicLayout.flat);
+    expect(find.text('Example: Song.mp3'), findsOneWidget);
+    expect(find.text('Secure storage unavailable.'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets(
     'save plain login, browse shares and nested folders, select on a small phone',

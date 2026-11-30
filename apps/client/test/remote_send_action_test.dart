@@ -306,7 +306,7 @@ void main() {
         fs.files,
         success
             ? {
-                'Test/Song.mp3': [73, 68, 51],
+                'Test/Artist/Album/Song.mp3': [73, 68, 51],
               }
             : isEmpty,
       );

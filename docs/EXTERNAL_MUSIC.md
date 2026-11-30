@@ -48,6 +48,16 @@
 5. Configure Home > Remote folder and choose a destination. Downloads in search,
    collection view and Now Playing use that saved folder, preserving lossy audio
    and converting lossless audio to MP3 320.
+   Its Folder layout setting places new saves, from library songs and online
+   sources alike, in `Album artist / Album` by default. The track artist is
+   used when no album artist is reported; compilations reported as Various
+   Artists stay together. Other presets are `Track artist / Album`, `Album
+   artist`, `Album` and the earlier flat `No folders`. Missing names become
+   `Unknown Artist`/`Unknown Album`, and unsafe characters are replaced. Missing
+   folders are created inside the chosen folder. Filenames, ` (1)` collision
+   suffixes and the no-overwrite publish are unchanged, and songs already sent
+   are never moved. A running or retried import keeps the layout it was queued
+   with.
 
 Monochrome remains available as an optional built-in source. If enabled, it can
 be selected alongside installed extensions in the Online source picker.

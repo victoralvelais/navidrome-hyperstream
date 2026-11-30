@@ -2,6 +2,7 @@ import 'package:shared_preferences_platform_interface/in_memory_shared_preferenc
 import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
 import 'package:hyperstream_client/widgets/floating_chrome.dart';
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -14,8 +15,10 @@ import 'package:hyperstream_client/features/library/library_screen.dart';
 import 'package:hyperstream_client/features/favorites/favorites_screen.dart';
 import 'package:hyperstream_client/features/playlists/playlist_tracks.dart';
 import 'package:hyperstream_client/features/playlists/playlists_screen.dart';
+import 'package:hyperstream_client/services/library_collections.dart';
 import 'package:hyperstream_client/services/navidrome_client.dart';
 import 'package:hyperstream_client/services/playback_service.dart';
+import 'package:hyperstream_client/widgets/collection_play_controls.dart';
 
 import 'support/collection_server.dart';
 import 'support/fake_player.dart';
@@ -35,6 +38,92 @@ Future<void> main() async {
       'MaterialIcons',
     )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
   }
+  testWidgets('Favorites transport uses the displayed songs', (tester) async {
+    final server = CollectionServer();
+    var favoritesGate = Completer<void>();
+    final client = NavidromeClient(
+      serverUrl: 'https://music.example.com',
+      username: 'test',
+      password: 'test',
+      httpClient: MockClient((request) async {
+        if (request.url.path.endsWith('getStarred2.view')) {
+          await favoritesGate.future;
+        }
+        return server.handle(request);
+      }),
+    );
+    final collections = LibraryCollections(client);
+    final player = FakePlayer();
+    final playback = PlaybackService(
+      player: player,
+      configureSession: (_) async {},
+    );
+    addTearDown(client.close);
+    addTearDown(collections.dispose);
+    addTearDown(() async {
+      final disposing = playback.dispose();
+      await tester.pump();
+      await disposing;
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: FavoritesScreen(
+            collections: collections,
+            playback: playback,
+            onAlbumSelected: (_) {},
+          ),
+        ),
+      ),
+    );
+    final controls = find.byType(CollectionPlayControls);
+    final play = find.descendant(of: controls, matching: find.text('Play'));
+    final shuffle = find.descendant(
+      of: controls,
+      matching: find.byTooltip('Shuffle'),
+    );
+    expect(tester.widget<CollectionPlayControls>(controls).onPlay, isNull);
+    expect(tester.widget<CollectionPlayControls>(controls).onShuffle, isNull);
+
+    final loading = collections.refreshFavorites();
+    await tester.pump();
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    expect(tester.widget<CollectionPlayControls>(controls).onPlay, isNull);
+    expect(tester.widget<CollectionPlayControls>(controls).onShuffle, isNull);
+    favoritesGate.complete();
+    await loading;
+    await tester.pumpAndSettle();
+    expect(tester.widget<CollectionPlayControls>(controls).onPlay, isNull);
+    expect(tester.widget<CollectionPlayControls>(controls).onShuffle, isNull);
+
+    server.favoriteSongs.addAll(['two', 'one']);
+    await collections.refreshFavorites();
+    await tester.pumpAndSettle();
+
+    favoritesGate = Completer<void>();
+    final reloading = collections.refreshFavorites();
+    await tester.pump();
+    expect(find.text('Second song'), findsOneWidget);
+    expect(tester.widget<CollectionPlayControls>(controls).onPlay, isNull);
+    expect(tester.widget<CollectionPlayControls>(controls).onShuffle, isNull);
+    favoritesGate.complete();
+    await reloading;
+    await tester.pumpAndSettle();
+
+    await tester.tap(play);
+    await tester.pumpAndSettle();
+    expect(playback.mediaItem.value!.id, 'two');
+    expect(playback.queue.value.map((item) => item.id), ['two', 'one']);
+    expect(player.shuffleModeEnabled, isFalse);
+
+    await tester.tap(shuffle);
+    await tester.pumpAndSettle();
+    expect(playback.queue.value.map((item) => item.id), ['two', 'one']);
+    expect(player.shuffleModeEnabled, isTrue);
+    expect(player.shuffleIndices, unorderedEquals([0, 1]));
+    await playback.pause();
+  });
+
   for (final viewport in [
     (
       name: 'phone',
@@ -181,7 +270,12 @@ Future<void> main() async {
             ),
           );
         }
-        await tap(find.text('Play favorite songs'));
+        await tap(
+          find.descendant(
+            of: find.byType(FavoritesScreen),
+            matching: find.text('Play'),
+          ),
+        );
         expect(playback.queue.value.map((item) => item.id), ['one']);
         await tap(find.byTooltip('Remove from favorites'));
         expect(server.favoriteAlbums, isEmpty);

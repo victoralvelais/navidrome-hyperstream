@@ -301,7 +301,7 @@ class _QueuePageState extends State<_QueuePage> {
                                       : 'Shuffle queue',
                                   isSelected: shuffle,
                                   icon: const AppIcon(Icons.shuffle_rounded),
-                                  onPressed: busy
+                                  onPressed: busy || playback.strictMix
                                       ? null
                                       : () => playback.setShuffleMode(
                                           shuffle
@@ -459,7 +459,7 @@ class _QueuePageState extends State<_QueuePage> {
                               GlassPopupMenuButton<String>(
                                 tooltip: 'Queue actions for ${next.title}',
                                 icon: const AppIcon(Icons.more_horiz_rounded),
-                                enabled: !busy,
+                                enabled: !busy && !playback.strictMix,
                                 itemBuilder: (_) => [
                                   menuAction(
                                     'remove',
@@ -470,7 +470,7 @@ class _QueuePageState extends State<_QueuePage> {
                                 onSelected: (_) =>
                                     playback.removeUpcoming(index),
                               ),
-                              if (!shuffle && !busy)
+                              if (!shuffle && !busy && !playback.strictMix)
                                 ReorderableDragStartListener(
                                   index: position,
                                   child: const Tooltip(

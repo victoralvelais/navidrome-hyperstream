@@ -17,6 +17,7 @@ import '../library/collection_actions.dart';
 import '../library/cover_art.dart';
 import '../library/artwork_backdrop.dart';
 import 'playlist_dialogs.dart';
+import 'playlist_mix_editor.dart';
 import '../search/library_search.dart';
 
 class PlaylistTracks extends StatefulWidget {
@@ -160,6 +161,21 @@ class PlaylistTracksState extends State<PlaylistTracks> {
   Widget build(BuildContext context) {
     final playlist = _playlist;
     final editable = playlist?.owner == widget.collections.client.username;
+    final mix = playlist == null
+        ? null
+        : widget.playback.mixStore
+              .forClient(widget.collections.client)
+              .playlist('playlist/${playlist.id}');
+    final strict =
+        editable && playlist?.readOnly == false && mix?.strict == true;
+    final entries = strict ? mix!.entries(playlist!.tracks) : null;
+    final originalIndex = entries == null
+        ? <String, int>{}
+        : {for (final (i, key) in entries.keys.indexed) key: i};
+    final sequence = entries == null ? null : mix!.sequence(entries);
+    final tracks = entries == null
+        ? playlist?.tracks
+        : [for (final key in sequence!) entries[key]!];
     return StreamBuilder<PlaybackState>(
       stream: widget.playback.playbackState,
       initialData: widget.playback.playbackState.value,
@@ -169,10 +185,8 @@ class PlaylistTracksState extends State<PlaylistTracks> {
         final queue = widget.playback.queue.value;
         final sameOrder =
             playlist != null &&
-            queue.length == playlist.tracks.length &&
-            queue.indexed.every(
-              (entry) => entry.$2.id == playlist.tracks[entry.$1].id,
-            );
+            queue.length == tracks!.length &&
+            queue.indexed.every((entry) => entry.$2.id == tracks[entry.$1].id);
         return ArtworkBackdrop(
           client: widget.collections.client,
           coverArt: playlist?.coverArt,
@@ -212,19 +226,37 @@ class PlaylistTracksState extends State<PlaylistTracks> {
                           CollectionPlayControls(
                             onPlay: playlist.tracks.isEmpty
                                 ? null
-                                : () => widget.playback.playAlbum(
+                                : () => widget.playback.playPlaylist(
                                     widget.collections.client,
-                                    playlist.tracks,
+                                    playlist,
                                     0,
                                   ),
                             onShuffle: playlist.tracks.isEmpty
                                 ? null
-                                : () => widget.playback.playAlbum(
+                                : () => widget.playback.playPlaylist(
                                     widget.collections.client,
-                                    playlist.tracks,
+                                    playlist,
                                     0,
                                     shuffle: true,
                                   ),
+                          ),
+                          TextButton.icon(
+                            icon: const AppIcon(Icons.tune_rounded),
+                            label: const Text('Playlist mix'),
+                            onPressed: _loading || _editing
+                                ? null
+                                : () async {
+                                    await Navigator.of(context).push<void>(
+                                      MaterialPageRoute(
+                                        builder: (_) => PlaylistMixEditor(
+                                          client: widget.collections.client,
+                                          playlist: playlist,
+                                          store: widget.playback.mixStore,
+                                        ),
+                                      ),
+                                    );
+                                    if (mounted) setState(() {});
+                                  },
                           ),
                           if (editable && !PageChrome.present(context))
                             TextButton.icon(
@@ -264,7 +296,10 @@ class PlaylistTracksState extends State<PlaylistTracks> {
                     ),
                   );
                 }
-                final song = playlist!.tracks[index - 1];
+                final row = sequence == null
+                    ? index - 1
+                    : originalIndex[sequence[index - 1]]!;
+                final song = playlist!.tracks[row];
                 return ListTile(
                   selected: sameOrder && playing.data?.queueIndex == index - 1,
                   leading: SizedBox(width: 28, child: Text('$index')),
@@ -282,12 +317,13 @@ class PlaylistTracksState extends State<PlaylistTracks> {
                     collections: widget.collections,
                     song: song,
                     enabled: !_editing && !_loading && _error == null,
-                    onRemove: editable ? () => _remove(index - 1) : null,
+                    onRemove: editable ? () => _remove(row) : null,
                   ),
-                  onTap: () => widget.playback.playAlbum(
+                  onTap: () => widget.playback.playPlaylist(
                     widget.collections.client,
-                    playlist.tracks,
-                    index - 1,
+                    playlist,
+                    row,
+                    fromRow: true,
                   ),
                 );
               },

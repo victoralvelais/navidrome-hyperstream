@@ -13,6 +13,59 @@ import 'package:hyperstream_client/services/playback_service.dart';
 import 'support/fake_player.dart';
 
 void main() {
+  testWidgets(
+    'mobile online search dismisses the keyboard without submitting the query',
+    (tester) async {
+      final calls = <String?>[];
+      final sources = MusicSources(
+        httpClient: () => MockClient((request) async {
+          calls.add(request.url.queryParameters['q']);
+          return http.Response('{"tracks":[],"releases":[]}', 200);
+        }),
+      )..enabled = true;
+      final client = NavidromeClient(
+        serverUrl: 'https://library.example',
+        username: 'user',
+        password: 'synthetic',
+      );
+      final playback = PlaybackService(player: FakePlayer());
+      addTearDown(() async {
+        final disposing = playback.dispose();
+        await tester.pump();
+        await disposing;
+        client.close();
+        sources.dispose();
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ExternalMusicPage(
+            client: client,
+            playback: playback,
+            sources: sources,
+          ),
+        ),
+      );
+      await tester.enterText(find.byType(TextField), 'Outside');
+      await tester.pump();
+      final editor = tester.widget<EditableText>(find.byType(EditableText));
+      expect(editor.focusNode.hasFocus, isTrue);
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      await tester.tap(find.text('Online'));
+      await tester.pump();
+
+      expect(editor.controller.text, 'Outside');
+      expect(calls, isEmpty);
+      expect(editor.focusNode.hasFocus, isFalse);
+      expect(tester.testTextInput.isVisible, isFalse);
+
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+      expect(calls, ['Outside']);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.iOS}),
+  );
+
   for (final brightness in Brightness.values) {
     testWidgets(
       'external search, album and shared playback at large text in $brightness',

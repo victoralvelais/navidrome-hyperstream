@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../services/library_catalog.dart';
 import '../../services/playback_service.dart';
+import '../../widgets/collection_play_controls.dart';
 import '../../widgets/floating_chrome.dart';
 import '../../widgets/pull_to_refresh.dart';
 import '../search/source_import_action.dart';
@@ -47,6 +48,7 @@ class _ListeningHistoryScreenState extends State<ListeningHistoryScreen> {
               return byTime == 0 ? a.id.compareTo(b.id) : byTime;
             });
       final labels = MaterialLocalizations.of(context);
+      final canPlay = tracks.isNotEmpty && !catalog.loading;
       return PullToRefresh(
         onRefresh: catalog.refresh,
         child: CustomScrollView(
@@ -76,6 +78,24 @@ class _ListeningHistoryScreenState extends State<ListeningHistoryScreen> {
                       const Text(
                         'Listening history is paused. Enable it in Home > Playback to record new listens.',
                       ),
+                    const SizedBox(height: 16),
+                    CollectionPlayControls(
+                      onPlay: canPlay
+                          ? () => widget.playback.playAlbum(
+                              catalog.client,
+                              tracks,
+                              0,
+                            )
+                          : null,
+                      onShuffle: canPlay
+                          ? () => widget.playback.playAlbum(
+                              catalog.client,
+                              tracks,
+                              0,
+                              shuffle: true,
+                            )
+                          : null,
+                    ),
                     if (catalog.loading) const LinearProgressIndicator(),
                     if (catalog.error != null) Text(catalog.error!),
                     if (tracks.isEmpty && !catalog.loading)

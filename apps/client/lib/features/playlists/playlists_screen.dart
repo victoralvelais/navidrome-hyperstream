@@ -1,3 +1,4 @@
+import '../../widgets/search_field_icon.dart';
 import 'package:hyperstream_client/widgets/app_icon.dart';
 
 import '../../widgets/glass_overlays.dart';
@@ -71,6 +72,7 @@ class PlaylistsScreen extends StatefulWidget {
 
 class _PlaylistsScreenState extends State<PlaylistsScreen> {
   final _search = TextEditingController();
+  final _searchFocus = FocusNode();
   @override
   void initState() {
     super.initState();
@@ -80,6 +82,7 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
 
   @override
   void dispose() {
+    _searchFocus.dispose();
     _search.dispose();
     super.dispose();
   }
@@ -142,11 +145,13 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
                     const SizedBox(height: 18),
                     TextField(
                       controller: _search,
+                      focusNode: _searchFocus,
+                      onTapOutside: (_) => _searchFocus.unfocus(),
                       onChanged: (_) => setState(() {}),
                       textInputAction: TextInputAction.search,
                       decoration: InputDecoration(
                         hintText: 'Search Playlists',
-                        prefixIcon: const AppIcon(Icons.search_rounded),
+                        prefixIcon: SearchFieldIcon(_searchFocus),
                         suffixIcon: query.isEmpty
                             ? null
                             : IconButton(

@@ -3034,101 +3034,48 @@ class ConcatenatingAudioSource extends AudioSource {
   }
 
   /// Appends an [AudioSource].
-  Future<void> add(AudioSource audioSource) {
-    return _lock.synchronized(() async {
-      final index = children.length;
-      children.add(audioSource);
-      _shuffleOrder.insert(index, 1);
-      final player = _player;
-      if (player != null) {
-        audioSource._onAttach(player);
-        await player._broadcastSequence();
-        if (player._active) {
-          await audioSource._onLoad();
-        }
-        await (await player._platform).concatenatingInsertAll(
-            ConcatenatingInsertAllRequest(
-                id: _id,
-                index: index,
-                children: [audioSource._toMessage()],
-                shuffleOrder: List.of(_shuffleOrder.indices)));
-      }
-    });
-  }
+  Future<void> add(AudioSource audioSource) => addAll([audioSource]);
 
   /// Inserts an [AudioSource] at [index].
-  Future<void> insert(int index, AudioSource audioSource) {
-    return _lock.synchronized(() async {
-      children.insert(index, audioSource);
-      _shuffleOrder.insert(index, 1);
-      final player = _player;
-      if (player != null) {
-        audioSource._onAttach(player);
-        await player._broadcastSequence();
-        if (player._active) {
-          await audioSource._onLoad();
-        }
-        await (await player._platform).concatenatingInsertAll(
-            ConcatenatingInsertAllRequest(
-                id: _id,
-                index: index,
-                children: [audioSource._toMessage()],
-                shuffleOrder: List.of(_shuffleOrder.indices)));
-      }
-    });
-  }
+  Future<void> insert(int index, AudioSource audioSource) =>
+      insertAll(index, [audioSource]);
 
   /// Appends multiple [AudioSource]s.
-  Future<void> addAll(List<AudioSource> children) {
-    return _lock.synchronized(() async {
-      final index = this.children.length;
-      this.children.addAll(children);
-      _shuffleOrder.insert(index, children.length);
-      final player = _player;
-      if (player != null) {
-        for (var child in children) {
-          child._onAttach(player);
-        }
-        await player._broadcastSequence();
-        if (player._active) {
-          for (var child in children) {
-            await child._onLoad();
-          }
-        }
-        await (await player._platform).concatenatingInsertAll(
-            ConcatenatingInsertAllRequest(
-                id: _id,
-                index: index,
-                children: children.map((child) => child._toMessage()).toList(),
-                shuffleOrder: List.of(_shuffleOrder.indices)));
-      }
-    });
-  }
+  Future<void> addAll(List<AudioSource> children) =>
+      _lock.synchronized(() => _insertAll(this.children.length, children));
 
   /// Inserts multiple [AudioSource]s at [index].
-  Future<void> insertAll(int index, List<AudioSource> children) {
-    return _lock.synchronized(() async {
-      this.children.insertAll(index, children);
-      _shuffleOrder.insert(index, children.length);
-      final player = _player;
-      if (player != null) {
-        for (var child in children) {
-          child._onAttach(player);
-        }
-        await player._broadcastSequence();
-        if (player._active) {
-          for (var child in children) {
-            await child._onLoad();
-          }
-        }
-        await (await player._platform).concatenatingInsertAll(
-            ConcatenatingInsertAllRequest(
-                id: _id,
-                index: index,
-                children: children.map((child) => child._toMessage()).toList(),
-                shuffleOrder: List.of(_shuffleOrder.indices)));
+  Future<void> insertAll(int index, List<AudioSource> children) =>
+      _lock.synchronized(() => _insertAll(index, children));
+
+  Future<void> _insertAll(int index, List<AudioSource> additions) async {
+    final batch = List<AudioSource>.of(additions);
+    children.insertAll(index, batch);
+    _shuffleOrder.insert(index, batch.length);
+    final player = _player;
+    if (player == null) return;
+    try {
+      for (final child in batch) {
+        child._onAttach(player);
       }
-    });
+      await player._broadcastSequence();
+      if (player._active) {
+        for (final child in batch) {
+          await child._onLoad();
+        }
+      }
+      await (await player._platform).concatenatingInsertAll(
+          ConcatenatingInsertAllRequest(
+              id: _id,
+              index: index,
+              children: batch.map((child) => child._toMessage()).toList(),
+              shuffleOrder: List.of(_shuffleOrder.indices)));
+    } catch (_) {
+      children.removeRange(index, index + batch.length);
+      _shuffleOrder.removeRange(index, index + batch.length);
+      await player._broadcastSequence();
+      rethrow;
+    }
   }
 
   /// Dynamically removes an [AudioSource] at [index] after this

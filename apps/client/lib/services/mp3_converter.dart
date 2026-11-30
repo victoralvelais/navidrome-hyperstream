@@ -90,6 +90,10 @@ class Mp3Converter {
     '-metadata',
     'artist=${track.artist}',
     if (track.album.isNotEmpty) ...['-metadata', 'album=${track.album}'],
+    if (track.albumArtist?.isNotEmpty == true) ...[
+      '-metadata',
+      'album_artist=${track.albumArtist}',
+    ],
     if (track.number != null) ...['-metadata', 'track=${track.number}'],
     if (track.source != null) ...['-metadata', 'disc=${track.source!.disc}'],
     if (track.source?.isrc != null) ...[

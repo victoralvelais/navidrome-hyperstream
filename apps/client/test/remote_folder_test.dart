@@ -3,7 +3,9 @@ import 'dart:io';
 
 import 'package:dart_smb2/dart_smb2.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hyperstream_client/models/library.dart';
 import 'package:hyperstream_client/services/remote_folder.dart';
+import 'package:hyperstream_client/services/remote_music_layout.dart';
 
 class MemoryRemoteStore implements RemoteFolderStore {
   RemoteFolderConfig? value;
@@ -88,6 +90,21 @@ class MemoryRemoteFs implements RemoteFileSystem {
   @override
   Future<void> delete(String path) async {
     files.remove(path);
+  }
+
+  final created = <String>[];
+  @override
+  Future<void> createFolder(String path) async {
+    if (folders.containsKey(path)) return;
+    if (files.containsKey(path)) throw const RemoteFolderNameTaken();
+    final slash = path.lastIndexOf('/');
+    final parent = slash < 0 ? '' : path.substring(0, slash);
+    if (!folders.containsKey(parent)) {
+      throw const Smb2Exception('Missing', type: Smb2ErrorType.notFound);
+    }
+    folders[parent]!.add(path.substring(slash + 1));
+    folders[path] = [];
+    created.add(path);
   }
 
   @override
@@ -677,6 +694,157 @@ void main() {
       },
     );
   });
+  group('music folder layout', () {
+    Track track({
+      String artist = 'Artist',
+      String? albumArtist,
+      String album = 'Album',
+    }) => Track(
+      id: 'id',
+      title: 'Song',
+      artist: artist,
+      albumArtist: albumArtist,
+      album: album,
+      duration: Duration.zero,
+    );
+
+    test('defaults to album artist, falling back to the track artist', () {
+      const layout = RemoteMusicLayout.defaultLayout;
+      expect(layout, RemoteMusicLayout.albumArtistAlbum);
+      expect(layout.folders(track(albumArtist: 'Band')), ['Band', 'Album']);
+      expect(layout.folders(track()), ['Artist', 'Album']);
+      expect(layout.folders(track(albumArtist: '  ')), ['Artist', 'Album']);
+      expect(
+        layout.folders(track(artist: 'Solo', albumArtist: 'Various Artists')),
+        ['Various Artists', 'Album'],
+      );
+      expect(
+        RemoteMusicLayout.artistAlbum.folders(
+          track(artist: 'Solo', albumArtist: 'Various Artists'),
+        ),
+        ['Solo', 'Album'],
+      );
+      expect(RemoteMusicLayout.flat.folders(track()), isEmpty);
+    });
+
+    test('missing metadata and unsafe names become portable folders', () {
+      const layout = RemoteMusicLayout.albumArtistAlbum;
+      expect(layout.folders(track(artist: 'Unknown artist', album: '')), [
+        'Unknown Artist',
+        'Unknown Album',
+      ]);
+      expect(layout.folders(track(artist: 'AC/DC', album: r'..\..')), [
+        'AC DC',
+        'Unknown Album',
+      ]);
+      expect(layout.folders(track(artist: '.hidden', album: 'CON')), [
+        'hidden',
+        '_CON',
+      ]);
+      expect(remoteFolderName('a\u0000b:c*?', 'x'), 'ab c');
+      expect(remoteFolderName('é' * 200, 'x').codeUnits.length, 60);
+    });
+
+    test('unknown saved layouts restore the default; flat persists', () {
+      expect(RemoteMusicLayout.restore(null), RemoteMusicLayout.defaultLayout);
+      expect(
+        RemoteMusicLayout.restore('bogus'),
+        RemoteMusicLayout.defaultLayout,
+      );
+      final config = RemoteFolderConfig.forDestination(
+        destination(),
+        layout: RemoteMusicLayout.flat,
+      );
+      expect(
+        RemoteFolderConfig.decode(config.encode()).layout,
+        RemoteMusicLayout.flat,
+      );
+      expect(
+        RemoteMusicLayout.albumArtistAlbum.example(),
+        'Album Artist / Album / Song.mp3',
+      );
+    });
+
+    test('setLayout keeps the connection and destination', () async {
+      final store = MemoryRemoteStore()
+        ..value = RemoteFolderConfig.forDestination(destination());
+      final remote = RemoteFolders(store: store);
+      await remote.restore();
+      final connection = remote.connection;
+      await remote.setLayout(RemoteMusicLayout.album);
+      expect(remote.layout, RemoteMusicLayout.album);
+      expect(identical(remote.connection, connection), isTrue);
+      expect(remote.destination!.address, destination().address);
+      expect(store.value!.layout, RemoteMusicLayout.album);
+      expect(remote.busy, isFalse);
+    });
+  });
+
+  group('nested uploads', () {
+    late Directory temp;
+    late File file;
+    late MemoryRemoteFs fs;
+    setUp(() async {
+      temp = await Directory.systemTemp.createTemp('hyperstream-remote-test-');
+      file = await File('${temp.path}/Song.mp3').writeAsBytes([1, 2, 3]);
+      fs = MemoryRemoteFs();
+    });
+    tearDown(() => temp.delete(recursive: true));
+    Future<String> send(List<String> folders) => sendRemoteFile(
+      fs: fs,
+      destination: destination(),
+      file: file,
+      cancelled: () => false,
+      onProgress: (_, _) {},
+      onFinishing: () {},
+      folders: folders,
+    );
+
+    test(
+      'creates missing folders and renames within the final folder',
+      () async {
+        expect(await send(['Band', 'Album']), 'Song.mp3');
+        expect(fs.created, ['Test/Band', 'Test/Band/Album']);
+        expect(fs.files.keys, ['Test/Band/Album/Song.mp3']);
+        final (from, to) = fs.renames.single;
+        expect(from, startsWith('Test/Band/Album/.hyperstream-'));
+        expect(to, 'Test/Band/Album/Song.mp3');
+      },
+    );
+
+    test('reuses existing folders and keeps existing files', () async {
+      fs.folders['Test']!.add('Band');
+      fs.folders['Test/Band'] = ['Album'];
+      fs.folders['Test/Band/Album'] = [];
+      fs.files['Test/Band/Album/Song.mp3'] = [9];
+      expect(await send(['Band', 'Album']), 'Song (1).mp3');
+      expect(fs.created, isEmpty);
+      expect(fs.files['Test/Band/Album/Song.mp3'], [9]);
+    });
+
+    test('a file named like a folder stops before uploading', () async {
+      fs.files['Test/Band'] = [9];
+      await expectLater(
+        send(['Band', 'Album']),
+        throwsA(isA<RemoteFolderNameTaken>()),
+      );
+      expect(fs.renames, isEmpty);
+      expect(fs.files.keys, ['Test/Band']);
+    });
+
+    test('unsafe folder components are rejected', () async {
+      for (final folders in [
+        ['..'],
+        ['a/b'],
+        ['.hidden'],
+        ['CON'],
+      ]) {
+        await expectLater(send(folders), throwsA(isA<RemoteFolderException>()));
+      }
+      expect(fs.created, isEmpty);
+    });
+  });
+
   test('native failures cannot leak passwords or server responses', () {
     const error = Smb2Exception(
       'password=secret; authenticated URL',

@@ -7,6 +7,7 @@ import 'music_provider.dart';
 import 'music_sources.dart';
 import 'navidrome_client.dart';
 import 'remote_folder.dart';
+import 'remote_music_layout.dart';
 import 'remote_transfer.dart';
 import 'remote_transfer_background.dart';
 import 'source_import_status.dart';
@@ -68,6 +69,10 @@ class SourceImports extends ChangeNotifier {
   transfer;
   bool active = false;
   List<Track> remaining = const [];
+
+  /// Chosen when the songs are queued. Retrying the remaining songs keeps it
+  /// so one album is not split across layouts; a new import uses the current.
+  RemoteMusicLayout layout = RemoteMusicLayout.defaultLayout;
   int completed = 0;
   RemoteTransferResult? issue;
   NavidromeClient? _client;
@@ -115,6 +120,7 @@ class SourceImports extends ChangeNotifier {
     );
     completed = 0;
     _client = client;
+    layout = remote.layout;
     return _run();
   }
 
@@ -278,6 +284,8 @@ class SourceImports extends ChangeNotifier {
       notifySuccess: remaining.length == 1,
       useActivity: useActivity,
       onProgress: progress,
+      layout: layout,
+      placement: () => metadata,
       export: AudioFileShare(
         client: client,
         track: track,

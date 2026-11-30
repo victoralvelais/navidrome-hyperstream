@@ -620,7 +620,7 @@ class _NowPlayingState extends State<_NowPlaying> {
           tooltip: shuffle ? 'Turn shuffle off' : 'Shuffle queue',
           isSelected: shuffle,
           color: shuffle ? palette.accent : Colors.white70,
-          onPressed: item == null || busy
+          onPressed: item == null || busy || playback.strictMix
               ? null
               : () => playback.setShuffleMode(
                   shuffle

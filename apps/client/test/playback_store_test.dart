@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hyperstream_client/services/navidrome_client.dart';
 import 'package:hyperstream_client/services/playback_store.dart';
+import 'package:hyperstream_client/services/playlist_mix.dart';
 
 import 'playback_continuity_test.dart' show savedQueue;
 
@@ -117,5 +118,44 @@ void main() {
       position: const Duration(minutes: 3),
     );
     expect(completed.safePosition, Duration.zero);
+  });
+
+  test('persists connection history changes and strict cue ranges', () async {
+    final original = savedQueue(index: 2);
+    final duplicateId = mixTrackId(original.tracks[2]);
+    await store.write(original);
+    await store.write(
+      PlaybackSnapshot(
+        tracks: original.tracks,
+        coverArtIds: original.coverArtIds,
+        index: 2,
+        position: Duration.zero,
+        linkHistory: {
+          2: [duplicateId],
+        },
+      ),
+    );
+    final reader = FilePlaybackStore(client, directory: () async => directory);
+    expect((await reader.read())?.linkHistory, {
+      2: [duplicateId],
+    });
+
+    await store.write(
+      PlaybackSnapshot(
+        tracks: original.tracks,
+        coverArtIds: original.coverArtIds,
+        index: 2,
+        position: const Duration(seconds: 3),
+        strictMix: true,
+        allowConnections: false,
+        clips: const {2: (1000, 5000)},
+      ),
+    );
+    final restored = (await reader.read())!;
+    expect(restored.strictMix, isTrue);
+    expect(restored.allowConnections, isFalse);
+    expect(restored.clips, {2: (1000, 5000)});
+    expect(restored.linkHistory, isEmpty);
+    expect(restored.safePosition, const Duration(seconds: 3));
   });
 }

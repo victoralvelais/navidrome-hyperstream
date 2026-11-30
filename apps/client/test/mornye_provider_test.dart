@@ -108,6 +108,72 @@ void main() {
   });
 
   test(
+    'album response supplies the compilation artist for its tracks',
+    () async {
+      operation = (request) async {
+        expect(request['method'], 'getAlbum');
+        expect(request['args'], ['album-id']);
+        return {
+          'name': 'Compilation',
+          'artists': 'Various Artists',
+          'tracks': [
+            {'id': 'track-id', 'name': 'Song', 'artists': 'Solo Artist'},
+          ],
+        };
+      };
+      final provider = MornyeProvider(sources, 'tidal-web', proxy);
+      final tracks = await provider.album(
+        const SourceAlbum(
+          id: 'album-id',
+          sourceId: 'mornye:tidal-web',
+          title: '',
+          artist: 'Solo Artist',
+        ),
+      );
+      expect(tracks.single.artist, 'Solo Artist');
+      expect(tracks.single.albumArtist, 'Various Artists');
+      expect(tracks.single.album, 'Compilation');
+    },
+  );
+
+  test(
+    'linked albums supply album credit and linked playlists do not',
+    () async {
+      operation = (request) async {
+        expect(request['method'], 'handleUrl');
+        final isAlbum = (request['args'].single as String).endsWith('/album');
+        return {
+          'type': isAlbum ? 'album' : 'playlist',
+          'name': isAlbum ? 'Compilation' : 'Favorites',
+          'artists': isAlbum ? 'Various Artists' : 'Playlist Curator',
+          'tracks': [
+            {
+              'id': 'track-id',
+              'name': 'Song',
+              'artists': 'Solo Artist',
+              if (!isAlbum) 'album_name': 'Original Album',
+            },
+          ],
+        };
+      };
+      final provider = MornyeProvider(sources, 'soundcloud', proxy);
+      final album = await provider.search(
+        'https://soundcloud.com/artist/sets/album',
+      );
+      final albumTracks = await provider.album(album.albums.single);
+      expect(albumTracks.single.albumArtist, 'Various Artists');
+      expect(albumTracks.single.album, 'Compilation');
+
+      final playlist = await provider.search(
+        'https://soundcloud.com/artist/sets/favorites',
+      );
+      final playlistTracks = await provider.album(playlist.albums.single);
+      expect(playlistTracks.single.albumArtist, isNull);
+      expect(playlistTracks.single.album, 'Original Album');
+    },
+  );
+
+  test(
     'SoundCloud links use its own resolver and strip tracking tokens',
     () async {
       final requests = <Map<String, dynamic>>[];

@@ -1,7 +1,7 @@
-import 'package:hyperstream_client/widgets/app_icon.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter/material.dart';
 
+import '../../widgets/collection_play_controls.dart';
 import '../../widgets/floating_chrome.dart';
 import '../../widgets/pull_to_refresh.dart';
 
@@ -10,6 +10,8 @@ import '../../services/library_collections.dart';
 import '../../services/playback_service.dart';
 import '../library/collection_actions.dart';
 import '../library/cover_art.dart';
+import '../playlists/playlist_mix_editor.dart';
+import '../../widgets/app_icon.dart';
 
 class FavoritesScreen extends StatelessWidget {
   const FavoritesScreen({
@@ -28,6 +30,7 @@ class FavoritesScreen extends StatelessWidget {
     builder: (context, _) {
       final albums = collections.favoriteAlbums;
       final songs = collections.favoriteSongs;
+      final canPlay = songs.isNotEmpty && !collections.favoritesLoading;
       return StreamBuilder<MediaItem?>(
         stream: playback.mediaItem,
         initialData: playback.mediaItem.value,
@@ -59,16 +62,35 @@ class FavoritesScreen extends StatelessWidget {
                       ),
                       const Text('The music you keep coming back to.'),
                       const SizedBox(height: 16),
-                      FilledButton.icon(
-                        onPressed: songs.isEmpty
-                            ? null
-                            : () => playback.playAlbum(
+                      CollectionPlayControls(
+                        trailing: IconButton(
+                          tooltip: 'Track connections',
+                          icon: const AppIcon(Icons.link_rounded),
+                          onPressed: () => Navigator.of(context).push<void>(
+                            MaterialPageRoute(
+                              builder: (_) => PlaylistMixEditor(
+                                client: collections.client,
+                                store: playback.mixStore,
+                                suggestions: songs,
+                              ),
+                            ),
+                          ),
+                        ),
+                        onPlay: canPlay
+                            ? () => playback.playAlbum(
                                 collections.client,
                                 songs,
                                 0,
-                              ),
-                        icon: const AppIcon(Icons.play_arrow_rounded),
-                        label: const Text('Play favorite songs'),
+                              )
+                            : null,
+                        onShuffle: canPlay
+                            ? () => playback.playAlbum(
+                                collections.client,
+                                songs,
+                                0,
+                                shuffle: true,
+                              )
+                            : null,
                       ),
                       if (collections.favoritesLoading)
                         const LinearProgressIndicator(),

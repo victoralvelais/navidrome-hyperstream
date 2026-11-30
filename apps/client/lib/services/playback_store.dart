@@ -20,6 +20,10 @@ class PlaybackSnapshot {
     this.shuffleOrder = const [],
     this.repeat = 'off',
     this.speed = 1,
+    this.strictMix = false,
+    this.allowConnections = true,
+    this.clips = const {},
+    this.linkHistory = const {},
   });
 
   final List<Track> tracks;
@@ -30,9 +34,21 @@ class PlaybackSnapshot {
   final List<int> shuffleOrder;
   final String repeat;
   final double speed;
+  final bool strictMix;
+  final bool allowConnections;
+  final Map<int, (int, int?)> clips;
+  // Each linked occurrence inherits its chain of sources. Evaluating a row
+  // adds its own identity, preventing duplicate draws and cyclic expansion.
+  final Map<int, List<String>> linkHistory;
 
   Duration get safePosition {
-    final duration = tracks[index].duration;
+    final clip = clips[index];
+    final duration = clip == null
+        ? tracks[index].duration
+        : Duration(
+            milliseconds:
+                (clip.$2 ?? tracks[index].duration.inMilliseconds) - clip.$1,
+          );
     if (position < Duration.zero) return Duration.zero;
     // A completed queue reopens at the beginning of its last song, paused.
     if (duration > Duration.zero && position >= duration) return Duration.zero;
@@ -66,6 +82,20 @@ class PlaybackSnapshot {
             shuffleOrder.toSet().length != tracks.length ||
             shuffleOrder.any((i) => i < 0 || i >= tracks.length))) {
       throw const FormatException('Invalid saved order');
+    }
+    if (strictMix && shuffleOrder.isNotEmpty ||
+        linkHistory.keys.any((i) => i < 0 || i >= tracks.length)) {
+      throw const FormatException('Invalid mix state');
+    }
+    for (final e in clips.entries) {
+      if (!strictMix ||
+          e.key < 0 ||
+          e.key >= tracks.length ||
+          e.value.$1 < 0 ||
+          e.value.$1 >= (e.value.$2 ?? tracks[e.key].duration.inMilliseconds) ||
+          (e.value.$2 ?? 0) > tracks[e.key].duration.inMilliseconds) {
+        throw const FormatException('Invalid mix cue');
+      }
     }
   }
 }
@@ -152,6 +182,10 @@ class FilePlaybackStore implements PlaybackStore {
     final changed =
         _last == null ||
         !identical(_last!.tracks, snapshot.tracks) ||
+        !mapEquals(_last!.linkHistory, snapshot.linkHistory) ||
+        _last!.strictMix != snapshot.strictMix ||
+        _last!.allowConnections != snapshot.allowConnections ||
+        !mapEquals(_last!.clips, snapshot.clips) ||
         !listEquals(_last!.coverArtIds, snapshot.coverArtIds) ||
         !listEquals(_last!.shuffleOrder, snapshot.shuffleOrder);
     if (changed) {
@@ -200,6 +234,15 @@ Future<void> _replace(File file, String contents) async {
 String _encodeQueue((String, PlaybackSnapshot) value) => jsonEncode({
   'schemaVersion': 1,
   'generation': value.$1,
+  'strictMix': value.$2.strictMix,
+  'allowConnections': value.$2.allowConnections,
+  'linkHistory': {
+    for (final e in value.$2.linkHistory.entries) e.key.toString(): e.value,
+  },
+  'clips': {
+    for (final e in value.$2.clips.entries)
+      e.key.toString(): [e.value.$1, e.value.$2],
+  },
   ...value.$2.progress,
   'shuffleOrder': value.$2.shuffleOrder,
   'coverArtIds': value.$2.coverArtIds,
@@ -210,6 +253,7 @@ String _encodeQueue((String, PlaybackSnapshot) value) => jsonEncode({
         'title': track.title,
         'artist': track.artist,
         'album': track.album,
+        if (track.albumArtist != null) 'albumArtist': track.albumArtist,
         'duration': track.duration.inSeconds,
         'track': track.number,
         'coverArt': track.coverArt,
@@ -239,6 +283,17 @@ String _encodeQueue((String, PlaybackSnapshot) value) => jsonEncode({
   final entries = data['tracks'] as List;
   if (entries.length > 100000) throw const FormatException();
   final snapshot = PlaybackSnapshot(
+    strictMix: data['strictMix'] == true,
+    allowConnections: data['allowConnections'] != false,
+    linkHistory: {
+      for (final e
+          in (data['linkHistory'] as Map<String, dynamic>? ?? {}).entries)
+        int.parse(e.key): List<String>.from(e.value as List),
+    },
+    clips: {
+      for (final e in (data['clips'] as Map<String, dynamic>? ?? {}).entries)
+        int.parse(e.key): (e.value[0] as int, e.value[1] as int?),
+    },
     tracks: List.unmodifiable(
       entries.map(
         (e) => Track.fromJson(e as Map<String, dynamic>, saved: true),
@@ -261,6 +316,10 @@ PlaybackSnapshot _withProgress(
 ) {
   final snapshot = PlaybackSnapshot(
     tracks: queue.tracks,
+    strictMix: queue.strictMix,
+    allowConnections: queue.allowConnections,
+    clips: queue.clips,
+    linkHistory: queue.linkHistory,
     coverArtIds: queue.coverArtIds,
     shuffleOrder: queue.shuffleOrder,
     index: data['index'] as int,

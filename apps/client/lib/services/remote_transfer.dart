@@ -6,6 +6,7 @@ import 'navidrome_client.dart';
 import 'music_provider.dart';
 import 'mornye_sources.dart';
 import 'remote_folder.dart';
+import 'remote_music_layout.dart';
 import 'remote_transfer_background.dart';
 import 'source_import_status.dart';
 
@@ -37,6 +38,8 @@ class RemoteTransfer with WidgetsBindingObserver {
     this.useActivity = false,
     this.notifySuccess = true,
     this.onProgress,
+    this.layout,
+    this.placement,
   }) : background = background ?? RemoteTransferBackground() {
     this.export =
         export ??
@@ -54,6 +57,14 @@ class RemoteTransfer with WidgetsBindingObserver {
   final bool useActivity;
   final bool notifySuccess;
   final void Function(SourceImportStatus)? onProgress;
+
+  /// A queued batch passes the layout it was started with. Otherwise the
+  /// layout saved when this transfer starts is used.
+  final RemoteMusicLayout? layout;
+
+  /// Metadata used for folders, read after the file is prepared so source
+  /// album lookups made during download apply. Defaults to [track].
+  final Track Function()? placement;
   late final AudioFileShare export;
   RemoteBackgroundMode? _mode;
   bool _started = false;
@@ -106,6 +117,7 @@ class RemoteTransfer with WidgetsBindingObserver {
     if (_started) throw StateError('This transfer has already started.');
     _started = true;
     final destination = remote.destination;
+    final layout = this.layout ?? remote.layout;
     if (destination == null || !remote.begin()) {
       export.dispose();
       return RemoteTransferResult(
@@ -144,10 +156,12 @@ class RemoteTransfer with WidgetsBindingObserver {
         total: length * 2 + 1,
         stage: 'Sending audio',
       );
+      final folders = layout.folders(placement?.call() ?? track);
       final name = await sendRemoteFile(
         fs: fs,
         destination: destination,
         file: file,
+        folders: folders,
         cancelled: () => _shouldCancel,
         onProgress: (sent, total) {
           onProgress?.call(
@@ -179,7 +193,9 @@ class RemoteTransfer with WidgetsBindingObserver {
           );
         },
       );
-      message = 'Sent $name to your remote folder.';
+      message = folders.isEmpty
+          ? 'Sent $name to your remote folder.'
+          : 'Sent $name to ${folders.join(' / ')} in your remote folder.';
       success = true;
     } on Object catch (error) {
       if (error is ProviderVerificationRequired) {

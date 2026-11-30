@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../services/remote_folder.dart';
+import '../../services/remote_music_layout.dart';
 import '../../widgets/glass_overlays.dart';
 import '../../widgets/glass_surface.dart';
 import 'remote_folder_browser.dart';
@@ -28,6 +29,8 @@ class _RemoteFolderSettingsState extends State<RemoteFolderSettings> {
   bool _verified = false;
   String? _loginMessage;
   bool _loginFailed = false;
+  String? _layoutError;
+  int _layoutResetCount = 0;
 
   @override
   void initState() {
@@ -134,6 +137,61 @@ class _RemoteFolderSettingsState extends State<RemoteFolderSettings> {
         _loginFailed = true;
       });
     }
+  }
+
+  Future<void> _chooseLayout(RemoteMusicLayout? layout) async {
+    if (layout == null || layout == _remote.layout) return;
+    setState(() => _layoutError = null);
+    try {
+      await _remote.setLayout(layout);
+    } on Object catch (e) {
+      if (!mounted) return;
+      setState(() {
+        // Rebuild the dropdown so it shows the persisted layout again.
+        _layoutResetCount++;
+        _layoutError = e is RemoteFolderException ? e.message : 'Could not save the folder layout. Unlock your device and try again.';
+      });
+    }
+  }
+
+  Widget _layoutCard(TextStyle? titleStyle, bool enabled) {
+    final layout = _remote.layout;
+    return _card([
+      Text('Music folders', style: titleStyle),
+      const SizedBox(height: 12),
+      DropdownButtonFormField<RemoteMusicLayout>(
+        key: ValueKey((layout, _layoutResetCount)),
+        initialValue: layout,
+        isExpanded: true,
+        decoration: const InputDecoration(labelText: 'Folder layout'),
+        items: [
+          for (final option in RemoteMusicLayout.values)
+            DropdownMenuItem(
+              value: option,
+              child: Text(
+                option == RemoteMusicLayout.defaultLayout
+                    ? '${option.label} (default)'
+                    : option.label,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+        ],
+        onChanged: enabled ? _chooseLayout : null,
+      ),
+      const SizedBox(height: 12),
+      Text(layout.description),
+      const SizedBox(height: 8),
+      Text(
+        'Example: ${layout.example()}',
+        style: Theme.of(context).textTheme.bodySmall,
+      ),
+      const SizedBox(height: 8),
+      Text(
+        'Applies to new saves. Songs already sent stay where they are, and a running import keeps its layout.',
+        style: Theme.of(context).textTheme.bodySmall,
+      ),
+      if (_layoutError != null) _status(_layoutError!, failed: true),
+    ]);
   }
 
   @override
@@ -366,6 +424,10 @@ class _RemoteFolderSettingsState extends State<RemoteFolderSettings> {
                 onVerified: () => setState(() => _verified = true),
               ),
           ]),
+          if (_remote.destination != null) ...[
+            const SizedBox(height: 16),
+            _layoutCard(titleStyle, enabled),
+          ],
           if (_remote.connection != null)
             TextButton(
               onPressed: enabled ? _forget : null,

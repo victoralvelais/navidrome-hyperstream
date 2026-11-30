@@ -12,6 +12,7 @@ import 'package:hyperstream_client/services/mornye_sources.dart';
 import 'package:hyperstream_client/services/mornye_provider.dart';
 import 'package:hyperstream_client/services/navidrome_client.dart';
 import 'package:hyperstream_client/services/remote_folder.dart';
+import 'package:hyperstream_client/services/remote_music_layout.dart';
 import 'package:hyperstream_client/services/remote_transfer.dart';
 import 'package:hyperstream_client/services/remote_transfer_background.dart';
 import 'package:hyperstream_client/services/source_imports.dart';
@@ -343,7 +344,7 @@ void main() {
     );
   }
   test(
-    'partial album retry retains confirmed progress and opts into activity',
+    'partial album retry retains progress and layout and opts into activity',
     () async {
       final sent = <String>[];
       final activities = <bool>[];
@@ -367,11 +368,16 @@ void main() {
       expect((await imports.send(client, tracks)).success, false);
       expect(imports.completed, 1);
       expect(imports.remaining, tracks.skip(1));
+      expect(imports.layout, RemoteMusicLayout.defaultLayout);
+      await remote.setLayout(RemoteMusicLayout.flat);
       fail = false;
       expect((await imports.retry()).success, true);
+      expect(imports.layout, RemoteMusicLayout.defaultLayout);
       expect(sent, [tracks[0].id, tracks[1].id, tracks[1].id, tracks[2].id]);
       expect(activities, [false, false, true, true]);
       expect(imports.remaining, isEmpty);
+      expect((await imports.send(client, [tracks.first])).success, true);
+      expect(imports.layout, RemoteMusicLayout.flat);
       imports.dispose();
     },
   );

@@ -7,6 +7,7 @@ import 'package:dart_smb2/dart_smb2.dart';
 import 'package:flutter/foundation.dart';
 
 import 'account_store.dart';
+import 'remote_music_layout.dart';
 
 /// The server login can be verified and saved before choosing a share.
 class RemoteConnection {
@@ -192,17 +193,28 @@ class RemoteDestination {
 
 /// One atomic secure-storage record for the login and optional destination.
 class RemoteFolderConfig {
-  const RemoteFolderConfig(this.connection, {this.share, this.folder = ''});
-  factory RemoteFolderConfig.forDestination(RemoteDestination destination) =>
-      RemoteFolderConfig(
-        destination.connection,
-        share: destination.share,
-        folder: destination.folder,
-      );
+  const RemoteFolderConfig(
+    this.connection, {
+    this.share,
+    this.folder = '',
+    this.layout = RemoteMusicLayout.defaultLayout,
+  });
+  factory RemoteFolderConfig.forDestination(
+    RemoteDestination destination, {
+    RemoteMusicLayout layout = RemoteMusicLayout.defaultLayout,
+  }) => RemoteFolderConfig(
+    destination.connection,
+    share: destination.share,
+    folder: destination.folder,
+    layout: layout,
+  );
 
   final RemoteConnection connection;
   final String? share;
   final String folder;
+
+  /// Applies to saves started after it is chosen; existing files stay put.
+  final RemoteMusicLayout layout;
   RemoteDestination? get destination => share == null
       ? null
       : connection.destination(share: share!, folder: folder);
@@ -215,6 +227,7 @@ class RemoteFolderConfig {
     'name': connection.name,
     'share': share,
     'folder': folder,
+    'layout': layout.id,
   });
 
   factory RemoteFolderConfig.decode(String value) {
@@ -234,6 +247,7 @@ class RemoteFolderConfig {
       ),
       share: record['share'] as String?,
       folder: record['folder'] as String? ?? '',
+      layout: RemoteMusicLayout.restore(record['layout']),
     );
     // Validate a saved destination before exposing it to transfer callers.
     config.destination;
@@ -304,6 +318,13 @@ class RemoteFolderException implements Exception {
   String toString() => message;
 }
 
+class RemoteFolderNameTaken extends RemoteFolderException {
+  const RemoteFolderNameTaken()
+    : super(
+        'A file in the remote folder has the same name as this song’s artist or album folder. Rename that file or choose another folder layout.',
+      );
+}
+
 class RemoteSendCancelled implements Exception {
   const RemoteSendCancelled();
 }
@@ -328,6 +349,10 @@ abstract interface class RemoteFileSystem {
   );
   Future<void> rename(String from, String to);
   Future<void> delete(String path);
+
+  /// Creates one directory whose parent exists. An existing directory is not
+  /// an error; a file with that name is. Never replaces anything.
+  Future<void> createFolder(String path);
   Future<void> close();
 }
 
@@ -440,6 +465,34 @@ class _SmbFileSystem implements RemoteFileSystem {
   @override
   Future<void> delete(String path) => pool.deleteFile(path);
   @override
+  Future<void> createFolder(String path) async {
+    Future<bool> isDirectory() async {
+      try {
+        return (await pool.stat(path)).isDirectory;
+      } on Smb2Exception catch (e) {
+        if (e.type == Smb2ErrorType.notFound) return false;
+        rethrow;
+      }
+    }
+
+    // Usually present after an album's first song: one stat, no create.
+    try {
+      if ((await pool.stat(path)).isDirectory) return;
+      throw const RemoteFolderNameTaken();
+    } on Smb2Exception catch (e) {
+      if (e.type != Smb2ErrorType.notFound) rethrow;
+    }
+    try {
+      // Not recursive: a missing parent (e.g. a removed destination) fails.
+      await pool.mkdir(path);
+    } on Smb2Exception catch (e) {
+      // Created meanwhile by another client or a concurrent save.
+      if (e.type != Smb2ErrorType.alreadyExists) rethrow;
+      if (!await isDirectory()) throw const RemoteFolderNameTaken();
+    }
+  }
+
+  @override
   Future<void> close() => pool.disconnect();
 }
 
@@ -525,6 +578,8 @@ class RemoteFolders extends ChangeNotifier {
   RemoteFolderConfig? _config;
   RemoteConnection? get connection => _config?.connection;
   RemoteDestination? get destination => _config?.destination;
+  RemoteMusicLayout get layout =>
+      _config?.layout ?? RemoteMusicLayout.defaultLayout;
   RemoteCheckStage? checking;
   String? error;
   bool loaded = false;
@@ -674,6 +729,7 @@ class RemoteFolders extends ChangeNotifier {
         next,
         share: keepFolder ? previous?.share : null,
         folder: keepFolder ? previous!.folder : '',
+        layout: previous?.layout ?? RemoteMusicLayout.defaultLayout,
       );
       stage = RemoteCheckStage.save;
       _checking(stage);
@@ -730,7 +786,7 @@ class RemoteFolders extends ChangeNotifier {
       cleanup = null;
       stage = RemoteCheckStage.save;
       _checking(stage);
-      final config = RemoteFolderConfig.forDestination(next);
+      final config = RemoteFolderConfig.forDestination(next, layout: layout);
       await store.write(config);
       _config = config;
       error = null;
@@ -749,6 +805,31 @@ class RemoteFolders extends ChangeNotifier {
       } on Object {
         /* Preserve the operation's result. */
       }
+      end();
+    }
+  }
+
+  /// Saves the layout for later transfers. Running and queued transfers keep
+  /// the layout they started with.
+  Future<void> setLayout(RemoteMusicLayout next) async {
+    final current = _config;
+    if (current == null || current.layout == next) return;
+    if (!begin()) {
+      throw const RemoteFolderException(
+        'Wait for the current transfer or check to finish.',
+      );
+    }
+    try {
+      // Keep the same connection object: batches use it to detect changes.
+      final config = RemoteFolderConfig(
+        current.connection,
+        share: current.share,
+        folder: current.folder,
+        layout: next,
+      );
+      await store.write(config);
+      _config = config;
+    } finally {
       end();
     }
   }
@@ -775,6 +856,7 @@ Future<String> sendRemoteFile({
   required bool Function() cancelled,
   required void Function(int sent, int total) onProgress,
   required VoidCallback onFinishing,
+  List<String> folders = const [],
 }) async {
   final baseName = file.uri.pathSegments.last;
   if (!_validComponent(baseName)) {
@@ -782,12 +864,32 @@ Future<String> sendRemoteFile({
       'The song filename is not supported by this folder.',
     );
   }
+  if (folders.length > 4 ||
+      folders.any(
+        (folder) =>
+            folder.isEmpty ||
+            !_validComponent(folder) ||
+            folder.startsWith('.'),
+      )) {
+    throw const RemoteFolderException(
+      'This song’s folder name is not supported by the remote folder.',
+    );
+  }
+  final relative = folders.join('/');
+  String place(String name) =>
+      destination.path(relative.isEmpty ? name : '$relative/$name');
   final length = await file.length();
-  final part = destination.path('.hyperstream-${_token()}.part');
+  final part = place('.hyperstream-${_token()}.part');
   var published = false;
   var renameStarted = false;
   try {
     if (cancelled()) throw const RemoteSendCancelled();
+    // Parents first. The upload and its rename stay in the final folder, so
+    // publication keeps the same-directory, no-overwrite rename.
+    for (var depth = 1; depth <= folders.length; depth++) {
+      await fs.createFolder(destination.path(folders.take(depth).join('/')));
+      if (cancelled()) throw const RemoteSendCancelled();
+    }
     await fs.write(
       part,
       file.openRead(),
@@ -807,7 +909,7 @@ Future<String> sendRemoteFile({
     final suffix = dot > 0 ? baseName.substring(dot) : '';
     for (var attempt = 0; attempt < 100; attempt++) {
       final name = attempt == 0 ? baseName : '$stem ($attempt)$suffix';
-      final target = destination.path(name);
+      final target = place(name);
       try {
         renameStarted = true;
         await fs.rename(part, target);

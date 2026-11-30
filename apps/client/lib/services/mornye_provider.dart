@@ -249,6 +249,26 @@ class MornyeProvider implements MusicProvider {
         'This source returned an incomplete collection. Try again before downloading it.',
       );
     }
+    // Playlist metadata must never leak into tracks. Links may resolve to
+    // either kind, so the response itself decides.
+    final isPlaylist = playlist || result['type'] == 'playlist';
+    final collection = result['album'] is Map ? result['album'] as Map : result;
+    // The response's own album artist wins over the incoming SourceAlbum,
+    // whose artist may be a track artist (e.g. from search results).
+    final collectionArtist = isPlaylist
+        ? null
+        : _optionalString(
+            collection['album_artist'] ??
+                collection['album_artists'] ??
+                collection['artists'] ??
+                collection['artist'],
+          );
+    final albumArtist =
+        collectionArtist ?? (isPlaylist || fromLink ? null : album.artist);
+    final albumTitle = isPlaylist
+        ? null
+        : _optionalString(collection['name']) ??
+              (fromLink ? null : album.title);
     // Playlist order and repeated songs are intentional. Never album-sort them.
     return raw
         .whereType<Map>()
@@ -256,7 +276,9 @@ class MornyeProvider implements MusicProvider {
           (e) => parseTrack(
             extensionId,
             e,
-            album: fromLink || playlist ? null : album,
+            album: isPlaylist || fromLink ? null : album,
+            albumArtist: albumArtist,
+            albumTitle: albumTitle,
           ),
         )
         .toList();
@@ -338,7 +360,13 @@ class MornyeProvider implements MusicProvider {
     );
   }
 
-  static Track parseTrack(String id, Map raw, {SourceAlbum? album}) {
+  static Track parseTrack(
+    String id,
+    Map raw, {
+    SourceAlbum? album,
+    String? albumArtist,
+    String? albumTitle,
+  }) {
     final trackId = raw['id']?.toString() ?? '';
     if (trackId.isEmpty) {
       throw const SourceException(
@@ -366,7 +394,17 @@ class MornyeProvider implements MusicProvider {
       id: 'external:${source.sourceId}:$trackId',
       title: _string(raw['name'] ?? raw['title'], 'Untitled track'),
       artist: _string(raw['artists'] ?? raw['artist'], 'Unknown artist'),
-      album: _string(raw['album_name'] ?? raw['album'], album?.title ?? ''),
+      album: _string(
+        raw['album_name'] ?? raw['album'],
+        albumTitle ?? album?.title ?? '',
+      ),
+      // An explicit track album_artist wins; otherwise the album response's
+      // artist (passed by album()). Never fall back to a track artist.
+      albumArtist:
+          _optionalString(raw['album_artist']) ??
+          _optionalString(raw['album_artists']) ??
+          _optionalString(albumArtist) ??
+          _optionalString(album?.artist),
       duration: Duration(
         milliseconds:
             _integer(raw['duration_ms']) ??
@@ -381,6 +419,19 @@ class MornyeProvider implements MusicProvider {
 
 String _string(dynamic value, String fallback) =>
     value is String && value.isNotEmpty ? value : fallback;
+String? _optionalString(dynamic value) {
+  final text = value is List
+      ? [
+          for (final item in value)
+            if (item is String)
+              item.trim()
+            else if (item is Map && item['name'] is String)
+              (item['name'] as String).trim(),
+        ].where((name) => name.isNotEmpty).join(', ')
+      : _string(value, '').trim();
+  return text.isEmpty || text == 'Unknown artist' ? null : text;
+}
+
 int? _integer(dynamic value) =>
     value is num ? value.toInt() : int.tryParse('$value');
 int? _count(dynamic value) {

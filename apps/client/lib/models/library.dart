@@ -53,6 +53,7 @@ class Track {
     required this.artist,
     required this.album,
     required this.duration,
+    this.albumArtist,
     this.number,
     this.coverArt,
     this.starred = false,
@@ -76,6 +77,7 @@ class Track {
         title: json['title'] as String? ?? 'Untitled track',
         artist: json['artist'] as String? ?? 'Unknown artist',
         album: json['album'] as String? ?? 'Unknown album',
+        albumArtist: _albumArtist(json),
         duration: Duration(seconds: (json['duration'] as num?)?.toInt() ?? 0),
         number: (json['track'] as num?)?.toInt(),
         coverArt: json['coverArt'] as String?,
@@ -103,6 +105,10 @@ class Track {
   final String title;
   final String artist;
   final String album;
+
+  /// Present when the library or source reports it. Compilations usually use
+  /// a shared name such as "Various Artists".
+  final String? albumArtist;
   final Duration duration;
   final int? number;
   final String? coverArt;
@@ -138,6 +144,7 @@ class Track {
     title: title,
     artist: artist,
     album: album,
+    albumArtist: albumArtist,
     duration: duration,
     number: number,
     coverArt: coverArt,
@@ -165,6 +172,24 @@ int? _boundedInteger(Object? value, int minimum, int maximum) =>
         value <= maximum
     ? value.toInt()
     : null;
+
+/// OpenSubsonic `displayAlbumArtist`, then its `albumArtists` list, then the
+/// legacy/cached `albumArtist` field.
+String? _albumArtist(Map<String, dynamic> json) {
+  String? text(Object? value) =>
+      value is String && value.trim().isNotEmpty ? value.trim() : null;
+  final display = text(json['displayAlbumArtist']);
+  if (display != null) return display;
+  final artists = json['albumArtists'];
+  if (artists is List) {
+    final names = [
+      for (final artist in artists)
+        if (artist is Map) ?text(artist['name']),
+    ];
+    if (names.isNotEmpty) return names.join(', ');
+  }
+  return text(json['albumArtist']);
+}
 
 List<String> _trackGenres(Map<String, dynamic> json) {
   final values = <String, String>{};

@@ -17,6 +17,7 @@ import 'listen_tracker.dart';
 import 'startup_stage.dart';
 import 'system_artwork.dart';
 import 'playback_store.dart';
+import 'playlist_mix.dart';
 import 'song_playback_store.dart';
 import 'playback_diagnostics.dart';
 
@@ -33,6 +34,7 @@ class PlaybackService extends BaseAudioHandler {
     AudioPlayer? player,
     AppPreferences? preferences,
     SongPlaybackStore? songPlaybackStore,
+    MixStore? mixStore,
     Future<void> Function(AudioSessionConfiguration)? configureSession,
     Duration Function()? listeningClock,
     DateTime Function()? listeningTime,
@@ -51,6 +53,7 @@ class PlaybackService extends BaseAudioHandler {
        diagnostics = diagnostics ?? PlaybackDiagnostics.instance,
        preferences = preferences ?? AppPreferences(),
        songPlaybackStore = songPlaybackStore ?? SongPlaybackStore(),
+       mixStore = mixStore ?? MixStore(),
        _configureSession = configureSession ?? _configureNativeSession,
        _artworkLoader = artworkLoader ?? SystemArtwork().load,
        _timerClock = timerClock ?? DateTime.now,
@@ -87,9 +90,11 @@ class PlaybackService extends BaseAudioHandler {
   }) async {
     onStage?.call(StartupStage.player);
     final songSettings = songPlaybackStore ?? await SongPlaybackStore.load();
+    final mixes = await MixStore.load();
     PlaybackService build() => PlaybackService(
       preferences: preferences,
       songPlaybackStore: songSettings,
+      mixStore: mixes,
       playbackStore: playbackStore ?? FilePlaybackStore.new,
     );
     final handler = Platform.isIOS
@@ -162,6 +167,14 @@ class PlaybackService extends BaseAudioHandler {
   final _sourceArtwork = SystemArtwork();
   final AppPreferences preferences;
   final SongPlaybackStore songPlaybackStore;
+  final MixStore mixStore;
+  bool _strictMix = false;
+  bool get strictMix => _strictMix;
+  bool _allowConnections = true;
+  Map<int, (int, int?)> _clips = const {};
+  Map<int, List<String>> _linkHistory = const {};
+  bool _insertingLinks = false;
+  AccountMix? _accountMix;
   final songPlaybackSettings = ValueNotifier(const SongPlaybackSettings());
   String? _activeSongKey;
   int _songSettingsEpoch = 0;
@@ -273,6 +286,7 @@ class PlaybackService extends BaseAudioHandler {
   PlaybackSnapshot? _snapshot() {
     final index = _player.currentIndex;
     if (_loading ||
+        _insertingLinks ||
         _listeningTracks.isEmpty ||
         index == null ||
         index < 0 ||
@@ -280,6 +294,10 @@ class PlaybackService extends BaseAudioHandler {
       return null;
     }
     return PlaybackSnapshot(
+      strictMix: _strictMix,
+      allowConnections: _allowConnections,
+      clips: _clips,
+      linkHistory: _linkHistory,
       tracks: _listeningTracks,
       coverArtIds: _queueCovers,
       index: index,
@@ -411,7 +429,8 @@ class PlaybackService extends BaseAudioHandler {
   Future<void> setRepeatMode(AudioServiceRepeatMode repeatMode) =>
       _changeSetting(() async {
         await _player.setLoopMode(switch (repeatMode) {
-          AudioServiceRepeatMode.one => LoopMode.one,
+          AudioServiceRepeatMode.one =>
+            _strictMix ? LoopMode.off : LoopMode.one,
           AudioServiceRepeatMode.all ||
           AudioServiceRepeatMode.group => LoopMode.all,
           _ => LoopMode.off,
@@ -423,6 +442,7 @@ class PlaybackService extends BaseAudioHandler {
   Future<void> setShuffleMode(AudioServiceShuffleMode shuffleMode) =>
       _changeSetting(() async {
         final enabled = shuffleMode != AudioServiceShuffleMode.none;
+        if (enabled && _strictMix) return;
         if (enabled) {
           _restoredOrder?.reshuffle = true;
           try {
@@ -626,6 +646,72 @@ class PlaybackService extends BaseAudioHandler {
     shuffle: shuffle,
   );
 
+  Future<void> playPlaylist(
+    NavidromeClient client,
+    MusicPlaylist playlist,
+    int index, {
+    bool shuffle = false,
+    bool fromRow = false,
+  }) {
+    final mix = mixStore.forClient(client).playlist('playlist/${playlist.id}');
+    if (!mix.strict || playlist.owner != client.username || playlist.readOnly) {
+      if (mix.connections) {
+        return playAlbum(client, playlist.tracks, index, shuffle: shuffle);
+      }
+      return _loadQueue(
+        client,
+        playlist.tracks,
+        index,
+        shuffle: shuffle,
+        allowConnections: false,
+      );
+    }
+    final entries = mix.entries(playlist.tracks);
+    final sequence = mix.sequence(entries);
+    if (index < 0 || index >= sequence.length) return Future.value();
+    final tracks = [for (final key in sequence) entries[key]!];
+    final clips = <int, (int, int?)>{};
+    for (var i = 0; i + 1 < tracks.length; i++) {
+      final cue = mix.cues[mix.pair(sequence[i], sequence[i + 1])];
+      final start = clips[i]?.$1 ?? 0;
+      if (cue == null ||
+          !cue.fits(tracks[i], tracks[i + 1]) ||
+          cue.exitMs <= start) {
+        continue;
+      }
+      clips[i] = (start, cue.exitMs);
+      if (cue.entryMs > 0) clips[i + 1] = (cue.entryMs, null);
+    }
+    final first = fromRow ? sequence.indexOf(entries.keys.elementAt(index)) : 0;
+    return _loadQueue(
+      client,
+      tracks,
+      first,
+      strictMix: true,
+      allowConnections: false,
+      clips: clips,
+    );
+  }
+
+  Future<void> playGeneratedPlaylist(
+    NavidromeClient client,
+    String? key,
+    List<Track> tracks,
+    int index, {
+    bool shuffle = false,
+  }) {
+    if (key == null || mixStore.forClient(client).playlist(key).connections) {
+      return playAlbum(client, tracks, index, shuffle: shuffle);
+    }
+    return _loadQueue(
+      client,
+      tracks,
+      index,
+      shuffle: shuffle,
+      allowConnections: false,
+    );
+  }
+
   Future<void> _loadQueue(
     NavidromeClient client,
     List<Track> tracks,
@@ -637,10 +723,18 @@ class PlaybackService extends BaseAudioHandler {
     bool preserveSleepTimer = false,
     bool automaticRecovery = false,
     bool verificationRecovery = false,
+    bool strictMix = false,
+    bool allowConnections = true,
+    Map<int, (int, int?)> clips = const {},
   }) {
     if (tracks.isEmpty || index < 0 || index >= tracks.length) {
       return Future.value();
     }
+    _strictMix = restored?.strictMix ?? strictMix;
+    _accountMix = mixStore.forClient(client);
+    _allowConnections = restored?.allowConnections ?? allowConnections;
+    _clips = restored?.clips ?? clips;
+    _linkHistory = restored?.linkHistory ?? const {};
     if (shuffle) index = _random.nextInt(tracks.length);
     final watch = Stopwatch()..start();
     diagnostics.record(
@@ -663,6 +757,9 @@ class PlaybackService extends BaseAudioHandler {
     _retrySnapshot =
         restored ??
         PlaybackSnapshot(
+          strictMix: _strictMix,
+          allowConnections: _allowConnections,
+          clips: _clips,
           tracks: List.unmodifiable(tracks),
           coverArtIds: List.unmodifiable(
             tracks.map((track) => track.coverArt ?? coverArtId),
@@ -715,33 +812,20 @@ class PlaybackService extends BaseAudioHandler {
         if (revision != _revision) return;
         await _player.setShuffleModeEnabled(false);
         if (revision != _revision) return;
+        if (_strictMix && _player.loopMode == LoopMode.one) {
+          await _player.setLoopMode(LoopMode.off);
+          if (revision != _revision) return;
+        }
         _queueCovers =
             restored?.coverArtIds ??
             List.unmodifiable(
               tracks.map((track) => track.coverArt ?? coverArtId),
             );
-        _restoredOrder = restored != null && restored.shuffleOrder.isNotEmpty
-            ? _RestoredShuffleOrder(restored.shuffleOrder)
-            : null;
+        _restoredOrder = _RestoredShuffleOrder(
+          restored?.shuffleOrder ?? const [],
+        );
         final items = tracks.indexed
-            .map(
-              (entry) => MediaItem(
-                id: entry.$2.id,
-                title: entry.$2.title,
-                artist: entry.$2.artist,
-                album: entry.$2.album,
-                duration: entry.$2.duration,
-                extras: {
-                  'coverArtId': ?_queueCovers[entry.$1],
-                  'starred': entry.$2.starred,
-                  'audioDetails': _audioDetails(entry.$2),
-                  'sourceArtwork': ?entry.$2.source?.artwork?.toString(),
-                  'sourceId': ?entry.$2.source?.sourceId,
-                  'playbackSourceId': _playbackSource(entry.$2),
-                  'external': entry.$2.source != null,
-                },
-              ),
-            )
+            .map((entry) => _mediaItem(entry.$2, _queueCovers[entry.$1]))
             .toList();
         queue.add(items);
         mediaItem.add(items[index]);
@@ -764,11 +848,11 @@ class PlaybackService extends BaseAudioHandler {
               () => _player.setAudioSources(
                 tracks.indexed
                     .map(
-                      (entry) => AudioSource.uri(
-                        entry.$2.source == null
-                            ? client.streamUri(entry.$2.id)
-                            : _sourceStreamUri(entry.$2.source!),
-                        tag: items[entry.$1],
+                      (entry) => _audioSource(
+                        client,
+                        entry.$2,
+                        items[entry.$1],
+                        _clips[entry.$1],
                       ),
                     )
                     .toList(),
@@ -793,7 +877,11 @@ class PlaybackService extends BaseAudioHandler {
             await _player.seek(restored.safePosition, index: index);
             if (revision != _revision) return;
           }
-          await _player.setLoopMode(LoopMode.values.byName(restored.repeat));
+          await _player.setLoopMode(
+            _strictMix && restored.repeat == 'one'
+                ? LoopMode.off
+                : LoopMode.values.byName(restored.repeat),
+          );
           if (revision != _revision) return;
           await _player.setShuffleModeEnabled(restored.shuffleOrder.isNotEmpty);
           if (revision != _revision) return;
@@ -866,8 +954,126 @@ class PlaybackService extends BaseAudioHandler {
     return _pending;
   }
 
+  MediaItem _mediaItem(Track track, String? cover) => MediaItem(
+    id: track.id,
+    title: track.title,
+    artist: track.artist,
+    album: track.album,
+    duration: track.duration,
+    extras: {
+      'coverArtId': ?cover,
+      'starred': track.starred,
+      'audioDetails': _audioDetails(track),
+      'sourceArtwork': ?track.source?.artwork?.toString(),
+      'sourceId': ?track.source?.sourceId,
+      'playbackSourceId': _playbackSource(track),
+      'external': track.source != null,
+    },
+  );
+
+  IndexedAudioSource _audioSource(
+    NavidromeClient client,
+    Track track,
+    MediaItem item,
+    (int, int?)? clip,
+  ) {
+    final uri = track.source == null
+        ? client.streamUri(track.id)
+        : _sourceStreamUri(track.source!);
+    final source = AudioSource.uri(uri, tag: item);
+    if (clip == null) return source;
+    return ClippingAudioSource(
+      child: source,
+      tag: item,
+      start: Duration(milliseconds: clip.$1),
+      end: clip.$2 == null ? null : Duration(milliseconds: clip.$2!),
+    );
+  }
+
+  void _checkConnections() {
+    final index = _player.currentIndex;
+    final client = _listeningClient;
+    final links = _accountMix?.links;
+    if (_disposed ||
+        _loading ||
+        _insertingLinks ||
+        _seeking ||
+        _strictMix ||
+        !_allowConnections ||
+        error.value != null ||
+        !_player.playing ||
+        _player.processingState != ProcessingState.ready ||
+        links == null ||
+        links.isEmpty ||
+        client == null ||
+        index == null) {
+      return;
+    }
+    final source = trackAt(index);
+    if (source == null) return;
+    final key = mixTrackId(source);
+    final connections = links[key];
+    if (connections == null || connections.isEmpty) return;
+    final ancestors = _linkHistory[index] ?? const <String>[];
+    if (ancestors.contains(key)) return;
+    final chain = [...ancestors, key];
+    _linkHistory = {..._linkHistory, index: chain};
+    final targets = [
+      for (final link in connections)
+        if (!chain.contains(mixTrackId(link.target)) &&
+            _random.nextInt(100) < link.percent)
+          link.target,
+    ];
+    if (targets.length + _listeningTracks.length > 100000) return;
+    if (targets.isEmpty) {
+      _scheduleCheckpoint();
+      return;
+    }
+    final revision = _revision;
+    // Native errors can arrive on the stream before the insert future settles.
+    // Keep the original traversal and the already-evaluated source occurrence.
+    _retrySnapshot = _snapshot();
+    _insertingLinks = true;
+    _pending = _pending.then((_) async {
+      try {
+        if (revision != _revision || _disposed || error.value != null) return;
+        final items = [for (final t in targets) _mediaItem(t, t.coverArt)];
+        _restoredOrder?.insertAfter = index;
+        await _player.insertAudioSources(index + 1, [
+          for (final (i, t) in targets.indexed)
+            _audioSource(client, t, items[i], null),
+        ]);
+        if (revision != _revision || _disposed || error.value != null) return;
+        _requestedArtwork.removeWhere((i) => i > index);
+        _linkHistory = {
+          for (final e in _linkHistory.entries)
+            (e.key > index ? e.key + targets.length : e.key): e.value,
+          for (var i = 0; i < targets.length; i++) index + 1 + i: chain,
+        };
+        _listeningTracks = List.of(_listeningTracks)
+          ..insertAll(index + 1, targets);
+        _queueCovers = List.of(_queueCovers)
+          ..insertAll(index + 1, targets.map((t) => t.coverArt));
+        queue.add(List.of(queue.value)..insertAll(index + 1, items));
+        _retrySnapshot = null;
+      } on Object catch (failure) {
+        if (revision == _revision) {
+          _insertingLinks = false;
+          _reportFailure(failure);
+        }
+      } finally {
+        _insertingLinks = false;
+        _restoredOrder?.insertAfter = null;
+        if (revision == _revision && !_disposed) {
+          _publishState();
+          _scheduleCheckpoint();
+        }
+      }
+    });
+  }
+
   void _publishItem() {
-    if (_loading) return;
+    if (_loading || _insertingLinks) return;
     _syncSongSettings();
     final index = _player.currentIndex;
     if (index != null && index >= 0 && index < queue.value.length) {
@@ -876,9 +1082,11 @@ class PlaybackService extends BaseAudioHandler {
       _loadArtwork(index);
     }
     _syncListening();
+    _checkConnections();
   }
 
   void _publishState() {
+    if (_insertingLinks) return;
     _checkSleepTimer();
     _publishItem();
     _syncListening();
@@ -960,6 +1168,8 @@ class PlaybackService extends BaseAudioHandler {
       }
       if (_disposed ||
           revision != _revision ||
+          index >= queue.value.length ||
+          queue.value[index].id != item.id ||
           uri == null ||
           uri.scheme != 'file') {
         return;
@@ -983,7 +1193,7 @@ class PlaybackService extends BaseAudioHandler {
   }
 
   void _syncListening() {
-    if (_disposed) return;
+    if (_disposed || _insertingLinks) return;
     final index = _player.currentIndex;
     if (!preferences.reportListens) {
       _listenTracker.clear();
@@ -1007,20 +1217,14 @@ class PlaybackService extends BaseAudioHandler {
         );
       }
       _listeningIndex = index;
-      _listenTracker.begin(
-        _listeningTracks[index].id,
-        _player.duration ?? _listeningTracks[index].duration,
-      );
+      _listenTracker.begin(_listeningTracks[index].id, _listenDuration(index));
     }
     final active =
         !_seeking &&
         error.value == null &&
         _player.playing &&
         _player.processingState == ProcessingState.ready;
-    _listenTracker.update(
-      active: active,
-      duration: _player.duration ?? _listeningTracks[index].duration,
-    );
+    _listenTracker.update(active: active, duration: _listenDuration(index));
     if (active && _listenTracker.pending) {
       _listenTimer ??= Timer.periodic(
         const Duration(seconds: 1),
@@ -1031,6 +1235,10 @@ class PlaybackService extends BaseAudioHandler {
       _listenTimer = null;
     }
   }
+
+  Duration _listenDuration(int index) => _clips.containsKey(index)
+      ? _listeningTracks[index].duration
+      : _player.duration ?? _listeningTracks[index].duration;
 
   void _submitListen(String trackId, DateTime startedAt) {
     final client = _listeningClient;
@@ -1357,16 +1565,36 @@ class PlaybackService extends BaseAudioHandler {
 
   @override
   Future<void> seek(Duration position) async {
-    if (!_loading) await _seekCommand(() => _player.seek(position));
+    if (_loading) return;
+    final i = _player.currentIndex;
+    final clip = _clips[i];
+    if (clip != null && i != null && i < _listeningTracks.length) {
+      final duration =
+          (clip.$2 ?? _listeningTracks[i].duration.inMilliseconds) - clip.$1;
+      position = Duration(
+        milliseconds: position.inMilliseconds.clamp(0, duration),
+      );
+    }
+    await _seekCommand(() => _player.seek(position));
   }
 
   @override
   Future<void> skipToNext() async {
+    if (_insertingLinks) {
+      final revision = _revision;
+      await _pending;
+      if (revision != _revision) return;
+    }
     if (!_loading && _player.hasNext) await _seekCommand(_player.seekToNext);
   }
 
   @override
   Future<void> skipToPrevious() async {
+    if (_insertingLinks) {
+      final revision = _revision;
+      await _pending;
+      if (revision != _revision) return;
+    }
     if (_loading || mediaItem.value == null || error.value != null) return;
     await _seekCommand(() async {
       final index = _player.currentIndex ?? 0;
@@ -1384,6 +1612,16 @@ class PlaybackService extends BaseAudioHandler {
 
   @override
   Future<void> skipToQueueItem(int index) async {
+    if (_insertingLinks) {
+      final revision = _revision;
+      final length = queue.value.length;
+      final current = _player.currentIndex;
+      await _pending;
+      if (revision != _revision) return;
+      if (current != null && index > current) {
+        index += queue.value.length - length;
+      }
+    }
     if (!_loading &&
         error.value != null &&
         _retrySnapshot != null &&
@@ -1396,6 +1634,10 @@ class PlaybackService extends BaseAudioHandler {
         index,
         restored: PlaybackSnapshot(
           tracks: saved.tracks,
+          strictMix: saved.strictMix,
+          allowConnections: saved.allowConnections,
+          clips: saved.clips,
+          linkHistory: saved.linkHistory,
           coverArtIds: saved.coverArtIds,
           index: index,
           position: Duration.zero,
@@ -1415,6 +1657,7 @@ class PlaybackService extends BaseAudioHandler {
   Future<void> removeUpcoming(int index) => _editQueue(index, null);
 
   Future<void> _editQueue(int from, int? to) {
+    if (_strictMix || _insertingLinks) return Future.value();
     final upcoming = upcomingIndices;
     if (_loading ||
         !upcoming.contains(from) ||
@@ -1435,21 +1678,28 @@ class PlaybackService extends BaseAudioHandler {
       final items = List<MediaItem>.of(queue.value);
       final tracks = List<Track>.of(_listeningTracks);
       final covers = List<String?>.of(_queueCovers);
+      final histories = List.generate(tracks.length, (i) => _linkHistory[i]);
       try {
         if (to == null) {
           await _player.removeAudioSourceAt(from);
           items.removeAt(from);
           tracks.removeAt(from);
           covers.removeAt(from);
+          histories.removeAt(from);
         } else {
           await _player.moveAudioSource(from, to);
           items.insert(to, items.removeAt(from));
           tracks.insert(to, tracks.removeAt(from));
           covers.insert(to, covers.removeAt(from));
+          histories.insert(to, histories.removeAt(from));
         }
         if (revision != _revision) return;
         _listeningTracks = tracks;
         _queueCovers = covers;
+        _linkHistory = {
+          for (final (i, history) in histories.indexed)
+            i: ?history,
+        };
         // The current song has not changed; preserve its listen progress.
         _listeningIndex = _player.currentIndex;
         if (sleepTimer.value?.endOfTrack == true) {
@@ -1561,9 +1811,20 @@ class _RestoredShuffleOrder extends DefaultShuffleOrder {
   final List<int> saved;
   bool _inserted = false;
   bool reshuffle = false;
+  int? insertAfter;
 
   @override
   void insert(int index, int count) {
+    if (insertAfter case final int current) {
+      final position = indices.indexOf(current);
+      if (position >= 0) {
+        for (var i = 0; i < indices.length; i++) {
+          if (indices[i] >= index) indices[i] += count;
+        }
+        indices.insertAll(position + 1, List.generate(count, (i) => index + i));
+        return;
+      }
+    }
     if (!_inserted && index == 0 && count == saved.length) {
       indices.addAll(saved);
       _inserted = true;
@@ -1574,6 +1835,6 @@ class _RestoredShuffleOrder extends DefaultShuffleOrder {
 
   @override
   void shuffle({int? initialIndex}) {
-    if (reshuffle) super.shuffle(initialIndex: initialIndex);
+    if (reshuffle || saved.isEmpty) super.shuffle(initialIndex: initialIndex);
   }
 }

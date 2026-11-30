@@ -12,6 +12,7 @@ import '../../services/playback_service.dart';
 import '../../services/smart_playlist_preview.dart';
 import '../../widgets/library_sync_status.dart';
 import '../library/cover_art.dart';
+import 'playlist_mix_editor.dart';
 
 /// A bounded on-screen sample; Play always uses the full evaluated result.
 class SmartPlaylistResults extends StatelessWidget {
@@ -36,8 +37,9 @@ class SmartPlaylistResults extends StatelessWidget {
     int index = 0,
     bool shuffle = false,
   ]) => unawaited(
-    playback.playAlbum(
+    playback.playGeneratedPlaylist(
       catalog.client,
+      definition == null ? null : 'smart/${definition!.id}',
       result.matches.map((match) => match.track).toList(),
       index,
       shuffle: shuffle,
@@ -117,6 +119,12 @@ class SmartPlaylistResults extends StatelessWidget {
                 ? null
                 : () => _play(result, 0, true),
           ),
+          if (definition != null)
+            PlaylistConnectionsSwitch(
+              client: catalog.client,
+              store: playback.mixStore,
+              mixKey: 'smart/${definition!.id}',
+            ),
           const SizedBox(height: 8),
           Text(
             definition != null && definition!.artistGap > 0

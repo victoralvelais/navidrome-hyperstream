@@ -392,19 +392,19 @@ public:
 
       result->Success(flutter::EncodableMap());
     } else if (method_call.method_name().compare("concatenatingInsertAll") == 0) {
+      if (!args) return result->Error("queue_insert_error", "Missing queue insertion arguments.");
       const auto* index = std::get_if<int>(ValueOrNull(*args, "index"));
       const auto* children = std::get_if<flutter::EncodableList>(ValueOrNull(*args, "children"));
 
-      auto items = mediaPlaybackList.Items();
-
-      int currentIndex = *index;
-      for (auto& child : *children) {
-        const auto* childMap = std::get_if<flutter::EncodableMap>(&child);
-        auto mediaSource = createMediaPlaybackItem(*childMap);
-        auto item = Playback::MediaPlaybackItem(mediaSource);
-
-        items.InsertAt(currentIndex, item);
-        currentIndex++;
+      if (!index || !children || *index < 0) {
+        return result->Error("queue_insert_error", "Invalid queue insertion.");
+      }
+      try {
+        insertItems(static_cast<uint32_t>(*index), *children, *args);
+      } catch (const std::exception&) {
+        return result->Error("queue_insert_error", "Invalid queue insertion.");
+      } catch (const winrt::hresult_error&) {
+        return result->Error("queue_insert_error", "Could not insert into the queue.");
       }
 
       result->Success(flutter::EncodableMap());
@@ -495,21 +495,20 @@ public:
   Playback::MediaPlaybackItem createMediaPlaybackItem(const flutter::EncodableMap& source) const& {
     const std::string* type = std::get_if<std::string>(ValueOrNull(source, "type"));
 
+    if (!type) throw std::invalid_argument("Missing source type");
     if (type->compare("clipping") == 0) {
       const auto* child = std::get_if<flutter::EncodableMap>(ValueOrNull(source, "child"));
+      if (!child) throw std::invalid_argument("Missing clipping child");
       auto childSource = createMediaSource(*child);
 
-      const auto* startUs = std::get_if<int32_t>(ValueOrNull(*child, "start"));
-      const auto* endUs = std::get_if<int32_t>(ValueOrNull(*child, "end"));
+      const auto* startUs = ValueOrNull(source, "start");
+      const auto* endUs = ValueOrNull(source, "end");
+      const auto start = startUs != nullptr && !startUs->IsNull()
+          ? startUs->LongValue() : 0;
 
-      auto start = 0; // Default to 0
-      if (startUs != nullptr) {
-        start = *startUs;
-      }
-
-      if (endUs != nullptr) {
+      if (endUs != nullptr && !endUs->IsNull()) {
         // We have a duration limit
-        auto duration = *endUs - start;
+        auto duration = endUs->LongValue() - start;
 
         return Playback::MediaPlaybackItem(
           childSource,
@@ -532,8 +531,10 @@ public:
   */
   MediaSource createMediaSource(const flutter::EncodableMap& source) const {
       const std::string* type = std::get_if<std::string>(ValueOrNull(source, "type"));
+      if (!type) throw std::invalid_argument("Missing source type");
       if (type->compare("progressive") == 0 || type->compare("dash") == 0 || type->compare("hls") == 0) {
           const auto* uri = std::get_if<std::string>(ValueOrNull(source, "uri"));
+          if (!uri) throw std::invalid_argument("Missing source URI");
           return MediaSource::CreateFromUri(
               Uri(TO_WIDESTRING(EncodeSpacesInUri(*uri)))
           );
@@ -685,20 +686,62 @@ public:
     broadcastState();
   }
 
+  std::vector<Playback::MediaPlaybackItem> orderedItems(
+      const flutter::EncodableMap& source,
+      const std::vector<Playback::MediaPlaybackItem>& items) {
+    const auto& shuffleOrder = std::get<flutter::EncodableList>(
+        source.at(flutter::EncodableValue("shuffleOrder")));
+    std::vector<int64_t> order;
+    for (const auto& value : shuffleOrder) order.push_back(value.LongValue());
+    return hyperstream::ApplyShuffleOrder(items, order);
+  }
+
+  void insertItems(uint32_t index, const flutter::EncodableList& children,
+                   const flutter::EncodableMap& request) {
+    auto items = mediaPlaybackList.Items();
+    if (index > items.Size()) throw std::invalid_argument("Invalid insertion index");
+    std::vector<Playback::MediaPlaybackItem> staged;
+    for (const auto& child : children) {
+      staged.push_back(createMediaPlaybackItem(std::get<flutter::EncodableMap>(child)));
+    }
+    std::vector<Playback::MediaPlaybackItem> planned;
+    for (auto item : items) planned.push_back(item);
+    planned.insert(planned.begin() + index, staged.begin(), staged.end());
+    const auto shuffled = orderedItems(request, planned);
+    const bool shuffleEnabled = mediaPlaybackList.ShuffleEnabled();
+    std::vector<Playback::MediaPlaybackItem> originalShuffle;
+    if (shuffleEnabled) {
+      for (auto item : mediaPlaybackList.ShuffledItems()) originalShuffle.push_back(item);
+    }
+    uint32_t inserted = 0;
+    try {
+      for (const auto& item : staged) {
+        items.InsertAt(index + inserted, item);
+        ++inserted;
+      }
+      if (shuffleEnabled) mediaPlaybackList.SetShuffledItems(shuffled);
+    } catch (...) {
+      while (inserted > 0) {
+        --inserted;
+        items.RemoveAt(index + inserted);
+      }
+      if (shuffleEnabled) mediaPlaybackList.SetShuffledItems(originalShuffle);
+      throw;
+    }
+  }
+
+  void applyShuffleOrder(const flutter::EncodableMap& source) {
+    std::vector<Playback::MediaPlaybackItem> items;
+    for (auto item : mediaPlaybackList.Items()) items.push_back(item);
+    mediaPlaybackList.SetShuffledItems(orderedItems(source, items));
+  }
+
   void setShuffleOrder(const flutter::EncodableMap& source) {
     const std::string* type = std::get_if<std::string>(ValueOrNull(source, "type"));
     // const std::string* id = std::get_if<std::string>(ValueOrNull(source, "id"));
 
     if (type->compare("concatenating") == 0) {
-      const auto* shuffleOrder = std::get_if<flutter::EncodableList>(ValueOrNull(source, "shuffleOrder"));
-
-      std::vector<Playback::MediaPlaybackItem> itemsCopy {};
-      for (auto item : mediaPlaybackList.Items()) {
-        itemsCopy.push_back(item);
-      }
-      std::vector<int64_t> order;
-      for (const auto& value : *shuffleOrder) order.push_back(value.LongValue());
-      mediaPlaybackList.SetShuffledItems(hyperstream::ApplyShuffleOrder(itemsCopy, order));
+      applyShuffleOrder(source);
 
       const auto* children = std::get_if<flutter::EncodableList>(ValueOrNull(source, "children"));
       for (auto child : *children) {

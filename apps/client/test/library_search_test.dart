@@ -9,6 +9,7 @@ import 'package:http/testing.dart';
 import 'package:hyperstream_client/app_theme.dart';
 import 'package:hyperstream_client/features/search/library_search.dart';
 import 'package:hyperstream_client/features/search/online_search_toggle.dart';
+import 'package:hyperstream_client/models/library.dart';
 import 'package:hyperstream_client/services/mornye_sources.dart';
 import 'package:hyperstream_client/services/music_provider.dart';
 import 'package:hyperstream_client/services/navidrome_client.dart';
@@ -38,6 +39,7 @@ void main() {
     MusicSources? sources,
     Brightness brightness = Brightness.dark,
     double textScale = 1,
+    ValueChanged<Album>? onAlbumSelected,
   }) async {
     final client = NavidromeClient(
       serverUrl: 'https://music.example.com',
@@ -65,7 +67,7 @@ void main() {
             discover: discover,
             client: client,
             playback: playback,
-            onAlbumSelected: (_) {},
+            onAlbumSelected: onAlbumSelected ?? (_) {},
             sources: sources,
           ),
         ),
@@ -79,6 +81,88 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pump();
   }
+
+  testWidgets(
+    'mobile library search dismisses the keyboard on a tap outside the field',
+    (tester) async {
+      final queries = <String?>[];
+      await mount(tester, (request) async {
+        queries.add(request.url.queryParameters['query']);
+        return results();
+      });
+      await query(tester, 'remix');
+      await tester.pumpAndSettle();
+      final editor = tester.widget<EditableText>(find.byType(EditableText));
+      expect(editor.focusNode.hasFocus, isTrue);
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      await tester.tap(find.textContaining('No matches.'));
+      await tester.pumpAndSettle();
+
+      expect(editor.controller.text, 'remix');
+      expect(queries, ['remix']);
+      expect(editor.focusNode.hasFocus, isFalse);
+      expect(tester.testTextInput.isVisible, isFalse);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.iOS}),
+  );
+
+  testWidgets(
+    'mobile library search opens an album on the first tap with the keyboard up',
+    (tester) async {
+      final selected = <String>[];
+      await mount(
+        tester,
+        (_) async => results(
+          albums: [
+            {'id': 'album', 'name': 'Matching album', 'artist': 'Artist'},
+          ],
+        ),
+        onAlbumSelected: (album) => selected.add(album.id),
+      );
+      await query(tester, 'remix');
+      await tester.pumpAndSettle();
+      final editor = tester.widget<EditableText>(find.byType(EditableText));
+      expect(editor.focusNode.hasFocus, isTrue);
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      await tester.tap(find.text('Matching album'));
+      await tester.pumpAndSettle();
+
+      expect(selected, ['album']);
+      expect(editor.controller.text, 'remix');
+      expect(editor.focusNode.hasFocus, isFalse);
+      expect(tester.testTextInput.isVisible, isFalse);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.iOS}),
+  );
+
+  testWidgets(
+    'mobile library search hides the keyboard using the search field control',
+    (tester) async {
+      final queries = <String?>[];
+      await mount(tester, (request) async {
+        queries.add(request.url.queryParameters['query']);
+        return results();
+      });
+      await query(tester, 'remix');
+      await tester.pumpAndSettle();
+      final hideKeyboard = find.byTooltip('Hide keyboard');
+      expect(hideKeyboard, findsOneWidget);
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      await tester.tap(hideKeyboard);
+      await tester.pumpAndSettle();
+
+      final editor = tester.widget<EditableText>(find.byType(EditableText));
+      expect(editor.controller.text, 'remix');
+      expect(queries, ['remix']);
+      expect(editor.focusNode.hasFocus, isFalse);
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(hideKeyboard, findsNothing);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.iOS}),
+  );
 
   testWidgets('iOS search keeps the editor focused during text selection', (
     tester,
