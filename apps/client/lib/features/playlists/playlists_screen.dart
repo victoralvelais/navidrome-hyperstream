@@ -1,4 +1,5 @@
 import '../../widgets/search_field_icon.dart';
+
 import 'package:hyperstream_client/widgets/app_icon.dart';
 
 import '../../widgets/glass_overlays.dart';

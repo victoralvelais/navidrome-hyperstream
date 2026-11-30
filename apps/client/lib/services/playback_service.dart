@@ -1697,8 +1697,7 @@ class PlaybackService extends BaseAudioHandler {
         _listeningTracks = tracks;
         _queueCovers = covers;
         _linkHistory = {
-          for (final (i, history) in histories.indexed)
-            i: ?history,
+          for (final (i, history) in histories.indexed) i: ?history,
         };
         // The current song has not changed; preserve its listen progress.
         _listeningIndex = _player.currentIndex;
