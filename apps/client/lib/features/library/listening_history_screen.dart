@@ -9,6 +9,7 @@ import '../../widgets/floating_chrome.dart';
 import '../../widgets/pull_to_refresh.dart';
 import '../search/source_import_action.dart';
 import 'cover_art.dart';
+import '../playlists/playlist_mix_editor.dart';
 
 /// One row per recording, with its most recent qualified listen and play count.
 class ListeningHistoryScreen extends StatefulWidget {
@@ -138,12 +139,22 @@ class _ListeningHistoryScreenState extends State<ListeningHistoryScreen> {
                     '${track.artist}\n${labels.formatShortDate(date)} · ${labels.formatTimeOfDay(TimeOfDay.fromDateTime(date))}',
                     maxLines: 2,
                   ),
-                  trailing: track.source == null
-                      ? null
-                      : SourceDownloadButton(
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      TrackConnectionsButton(
+                        client: catalog.client,
+                        store: widget.playback.mixStore,
+                        song: track,
+                        suggestions: tracks,
+                      ),
+                      if (track.source != null)
+                        SourceDownloadButton(
                           client: catalog.client,
                           tracks: [track],
                         ),
+                    ],
+                  ),
                   onTap: () => unawaited(
                     widget.playback.playAlbum(catalog.client, tracks, index),
                   ),

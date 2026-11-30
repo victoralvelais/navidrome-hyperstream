@@ -160,6 +160,12 @@ class SmartPlaylistResults extends StatelessWidget {
               subtitle: Text(
                 '${match.track.artist}\n${match.reason}${match.score == null ? '' : '\n${match.score!.explanation}'}',
               ),
+              trailing: TrackConnectionsButton(
+                client: catalog.client,
+                store: playback.mixStore,
+                song: match.track,
+                suggestions: catalog.tracks,
+              ),
               onTap: preview.busy ? null : () => _play(result, index),
             ),
           if (result.matches.length > 50)

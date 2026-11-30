@@ -315,6 +315,8 @@ class PlaylistTracksState extends State<PlaylistTracks> {
                   ),
                   trailing: SongActions(
                     collections: widget.collections,
+                    mixStore: widget.playback.mixStore,
+                    suggestions: playlist.tracks,
                     song: song,
                     enabled: !_editing && !_loading && _error == null,
                     onRemove: editable ? () => _remove(row) : null,

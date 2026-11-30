@@ -204,6 +204,8 @@ class _AlbumTracksState extends State<AlbumTracks> {
                       if (widget.collections != null)
                         SongActions(
                           collections: widget.collections!,
+                          mixStore: widget.playback.mixStore,
+                          suggestions: tracks,
                           song: track,
                         ),
                     ],

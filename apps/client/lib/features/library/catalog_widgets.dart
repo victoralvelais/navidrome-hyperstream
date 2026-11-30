@@ -254,6 +254,8 @@ class _CatalogPageState extends State<CatalogPage> {
               subtitle: Text(song.artist, maxLines: 1),
               trailing: SongActions(
                 collections: widget.collections,
+                mixStore: widget.playback.mixStore,
+                suggestions: _songs,
                 song: song,
               ),
               onTap: () =>

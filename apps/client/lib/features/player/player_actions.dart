@@ -11,6 +11,7 @@ import '../../services/remote_folder.dart';
 import '../../widgets/glass_overlays.dart';
 import '../library/collection_actions.dart';
 import '../playlists/playlist_dialogs.dart';
+import '../playlists/playlist_mix_editor.dart';
 import 'audio_share_dialog.dart';
 import 'remote_send_action.dart';
 
@@ -35,9 +36,11 @@ class NowPlayingTrackActions extends StatefulWidget {
 class _NowPlayingTrackActionsState extends State<NowPlayingTrackActions> {
   bool _busy = false;
   String? _action;
+  Track? _menuSong;
   Future<void> _select(String action) async {
     if (_busy) return;
-    final song = widget.song;
+    final song = _menuSong ?? widget.song;
+    _menuSong = null;
     final collections = widget.collections;
     setState(() {
       _busy = true;
@@ -55,6 +58,14 @@ class _NowPlayingTrackActionsState extends State<NowPlayingTrackActions> {
               ...tracks,
             ], 0);
           }
+        case 'connections':
+          await openTrackConnections(
+            context,
+            client: collections.client,
+            store: widget.playback.mixStore,
+            song: song,
+            suggestions: widget.playback.queueTracks,
+          );
         case 'album':
         case 'artist':
           final track =
@@ -165,15 +176,24 @@ class _NowPlayingTrackActionsState extends State<NowPlayingTrackActions> {
         enabled: !_busy,
         icon:
             _busy &&
-                !['rating', 'playlist', 'share', 'remote'].contains(_action)
+                ![
+                  'rating',
+                  'playlist',
+                  'share',
+                  'remote',
+                  'connections',
+                ].contains(_action)
             ? const SizedBox.square(
                 dimension: 18,
                 child: CircularProgressIndicator(strokeWidth: 2),
               )
             : const AppIcon(Icons.more_horiz_rounded),
+        onOpened: () => _menuSong = song,
+        onCanceled: () => _menuSong = null,
         onSelected: _select,
         itemBuilder: (_) => [
           menuAction('mix', 'Instant Mix', Icons.auto_awesome_rounded),
+          menuAction('connections', 'Track connections', Icons.link_rounded),
           menuAction(
             'album',
             'Show album',

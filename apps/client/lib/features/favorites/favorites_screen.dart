@@ -169,7 +169,12 @@ class FavoritesScreen extends StatelessWidget {
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
-                    trailing: SongActions(collections: collections, song: song),
+                    trailing: SongActions(
+                      collections: collections,
+                      mixStore: playback.mixStore,
+                      song: song,
+                      suggestions: songs,
+                    ),
                     onTap: () =>
                         playback.playAlbum(collections.client, songs, index),
                   );

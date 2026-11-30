@@ -495,6 +495,8 @@ class _LibrarySearchState extends State<LibrarySearch> {
                             ? const AppIcon(Icons.play_arrow_rounded)
                             : SongActions(
                                 collections: widget.collections!,
+                                mixStore: widget.playback.mixStore,
+                                suggestions: _songs,
                                 song: song,
                               ),
                         onTap: () {

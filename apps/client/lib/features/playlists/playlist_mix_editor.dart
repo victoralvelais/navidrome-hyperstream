@@ -4,16 +4,66 @@ import '../../models/library.dart';
 import '../../services/navidrome_client.dart';
 import '../../services/playlist_mix.dart';
 
+Future<void> openTrackConnections(
+  BuildContext context, {
+  required NavidromeClient client,
+  required MixStore store,
+  required Track song,
+  Iterable<Track> suggestions = const [],
+}) {
+  final tracks = suggestions.toList();
+  return Navigator.of(context).push<void>(
+    MaterialPageRoute(
+      builder: (_) => PlaylistMixEditor(
+        client: client,
+        store: store,
+        initialSource: song,
+        suggestions: tracks,
+      ),
+    ),
+  );
+}
+
+class TrackConnectionsButton extends StatelessWidget {
+  const TrackConnectionsButton({
+    super.key,
+    required this.client,
+    required this.store,
+    required this.song,
+    this.suggestions = const [],
+  });
+
+  final NavidromeClient client;
+  final MixStore store;
+  final Track song;
+  final Iterable<Track> suggestions;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+    tooltip: 'Track connections for ${song.title}',
+    icon: const Icon(Icons.link_rounded),
+    onPressed: () => openTrackConnections(
+      context,
+      client: client,
+      store: store,
+      song: song,
+      suggestions: suggestions,
+    ),
+  );
+}
+
 class PlaylistMixEditor extends StatefulWidget {
   const PlaylistMixEditor({
     super.key,
     required this.client,
     this.playlist,
+    this.initialSource,
     this.suggestions = const [],
     required this.store,
   });
   final NavidromeClient client;
   final MusicPlaylist? playlist;
+  final Track? initialSource;
   final List<Track> suggestions;
   final MixStore store;
 
@@ -27,7 +77,7 @@ class _PlaylistMixEditorState extends State<PlaylistMixEditor> {
       ? PlaylistMix()
       : account.playlist('playlist/${widget.playlist!.id}');
   late final entries = mix.entries(widget.playlist?.tracks ?? const []);
-  Track? source;
+  late Track? source = widget.initialSource;
 
   Future<void> _change(VoidCallback change) async {
     setState(change);

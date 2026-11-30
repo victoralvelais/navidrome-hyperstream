@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:math';
 
@@ -357,6 +358,8 @@ class PlaybackService extends BaseAudioHandler {
     await reset(clearSaved: false);
     await saving;
   }
+
+  Iterable<Track> get queueTracks => UnmodifiableListView(_listeningTracks);
 
   Track? trackAt(int index) => index >= 0 && index < _listeningTracks.length
       ? _listeningTracks[index]

@@ -292,6 +292,18 @@ class _NowPlayingState extends State<_NowPlaying> {
                       icon: Icons.library_music_outlined,
                       title: 'Song actions',
                       trailing: _actions(track),
+                    )
+                  else if (track != null)
+                    tile(
+                      icon: Icons.link_rounded,
+                      title: 'Track connections',
+                      onTap: () => openTrackConnections(
+                        context,
+                        client: widget.client,
+                        store: playback.mixStore,
+                        song: track,
+                        suggestions: playback.queueTracks,
+                      ),
                     ),
                   tile(
                     icon: Icons.info_outline_rounded,

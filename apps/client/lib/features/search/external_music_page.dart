@@ -17,6 +17,7 @@ import '../../widgets/glass_surface.dart';
 import '../../widgets/pull_to_refresh.dart';
 import '../../widgets/music_source_icon.dart';
 import '../library/cover_art.dart';
+import '../playlists/playlist_mix_editor.dart';
 import '../player/player_controls.dart';
 import '../settings/music_source_settings.dart';
 import 'source_import_action.dart';
@@ -376,7 +377,18 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
           overflow: TextOverflow.ellipsis,
         ),
         onTap: track.source!.available ? () => _play(track) : null,
-        trailing: SourceDownloadButton(client: widget.client, tracks: [track]),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TrackConnectionsButton(
+              client: widget.client,
+              store: widget.playback.mixStore,
+              song: track,
+              suggestions: tracks,
+            ),
+            SourceDownloadButton(client: widget.client, tracks: [track]),
+          ],
+        ),
       ),
     if (widget.showAlbums && albums.isNotEmpty) _heading('Albums'),
     for (final album in widget.showAlbums ? albums : <SourceAlbum>[])

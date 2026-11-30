@@ -183,6 +183,12 @@ class _RecentRadioScreenState extends State<RecentRadioScreen> {
                       maxLines: 3,
                       overflow: TextOverflow.ellipsis,
                     ),
+                    trailing: TrackConnectionsButton(
+                      client: radio.client,
+                      store: widget.playback.mixStore,
+                      song: match.track,
+                      suggestions: preview.matches.map((match) => match.track),
+                    ),
                     onTap: () => _play(preview, index),
                   );
                 },

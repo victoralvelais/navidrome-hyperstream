@@ -6,11 +6,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:hyperstream_client/app_theme.dart';
+import 'package:hyperstream_client/features/library/collection_actions.dart';
 import 'package:hyperstream_client/features/player/player_actions.dart';
+import 'package:hyperstream_client/features/playlists/playlist_mix_editor.dart';
 import 'package:hyperstream_client/models/library.dart';
 import 'package:hyperstream_client/services/library_collections.dart';
 import 'package:hyperstream_client/services/navidrome_client.dart';
 import 'package:hyperstream_client/services/playback_service.dart';
+import 'package:hyperstream_client/services/playlist_mix.dart';
 import 'package:hyperstream_client/widgets/glass_overlays.dart';
 import 'package:hyperstream_client/widgets/glass_surface.dart';
 
@@ -18,7 +21,7 @@ import 'support/fake_player.dart';
 
 void main() {
   testWidgets(
-    'track actions navigate, rate, favorite, mix, and share without credentials',
+    'track actions navigate, rate, favorite, mix, link, and share without credentials',
     (tester) async {
       const track = Track(
         id: 'seed',
@@ -55,6 +58,8 @@ void main() {
       );
       final store = LibraryCollections(client);
       final playback = PlaybackService(player: FakePlayer());
+      final currentTrack = ValueNotifier(track);
+      addTearDown(currentTrack.dispose);
       addTearDown(() async {
         store.dispose();
         final disposing = playback.dispose();
@@ -85,12 +90,15 @@ void main() {
           theme: hyperstreamTheme(Brightness.dark),
           home: Scaffold(
             body: Center(
-              child: NowPlayingTrackActions(
-                song: track,
-                playback: playback,
-                collections: store,
-                onAlbum: (album) => selectedAlbum = album,
-                onArtist: (artist) => selectedArtist = artist,
+              child: ValueListenableBuilder(
+                valueListenable: currentTrack,
+                builder: (context, song, _) => NowPlayingTrackActions(
+                  song: song,
+                  playback: playback,
+                  collections: store,
+                  onAlbum: (album) => selectedAlbum = album,
+                  onArtist: (artist) => selectedArtist = artist,
+                ),
               ),
             ),
           ),
@@ -126,6 +134,27 @@ void main() {
       await tester.pumpAndSettle();
       expect(playback.queue.value.map((item) => item.id), ['seed', 'next']);
       await open();
+      final connections = find.text('Track connections');
+      expect(
+        tester.getCenter(connections).dy,
+        greaterThan(tester.getCenter(find.text('Instant Mix')).dy),
+      );
+      expect(
+        tester.getCenter(connections).dy,
+        lessThan(tester.getCenter(find.text('Show album')).dy),
+      );
+      currentTrack.value = playback.queueTracks.last;
+      await tester.pumpAndSettle();
+      await tester.tap(connections);
+      await tester.pumpAndSettle();
+      expect(find.byType(PlaylistMixEditor), findsOneWidget);
+      expect(find.text('First song · Change source'), findsOneWidget);
+      expect(find.text('Add linked track'), findsOneWidget);
+      expect(playback.queue.value.map((item) => item.id), ['seed', 'next']);
+      await tester.pageBack();
+      currentTrack.value = track;
+      await tester.pumpAndSettle();
+      await open();
       await tester.tap(find.text('Share · copy details'));
       await tester.pumpAndSettle();
       expect(shared, 'First song — Artist\nAlbum');
@@ -136,6 +165,56 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('song actions open existing links for the menu track', (
+    tester,
+  ) async {
+    const source = Track(
+      id: 'source',
+      title: 'Source song',
+      artist: 'Artist',
+      album: 'Album',
+      duration: Duration(minutes: 3),
+    );
+    const target = Track(
+      id: 'target',
+      title: 'Target song',
+      artist: 'Artist',
+      album: 'Album',
+      duration: Duration(minutes: 3),
+    );
+    final client = NavidromeClient(
+      serverUrl: 'https://music.example.com',
+      username: 'test',
+      password: 'test',
+    );
+    final collections = LibraryCollections(client);
+    addTearDown(client.close);
+    addTearDown(collections.dispose);
+    final mixStore = MixStore();
+    mixStore.forClient(client).links[mixTrackId(source)] = [
+      TrackConnection(target, 37),
+    ];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SongActions(
+            collections: collections,
+            song: source,
+            mixStore: mixStore,
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.byTooltip('Song actions for Source song'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Track connections'));
+    await tester.pumpAndSettle();
+    expect(find.byType(PlaylistMixEditor), findsOneWidget);
+    expect(find.text('Source song · Change source'), findsOneWidget);
+    expect(find.widgetWithText(ListTile, 'Target song'), findsOneWidget);
+    expect(find.text('37% chance'), findsOneWidget);
+  });
 
   testWidgets('an open glass sheet responds to Reduce Transparency', (
     tester,

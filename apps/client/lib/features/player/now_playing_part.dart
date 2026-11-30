@@ -203,6 +203,7 @@ class _QueuePageState extends State<_QueuePage> {
                       itemBuilder: (context, position) {
                         final index = earlier[earlier.length - 1 - position];
                         final entry = queue.data![index];
+                        final song = playback.trackAt(index);
                         return ListTile(
                           key: ValueKey('earlier-queue-$index'),
                           contentPadding: const EdgeInsets.symmetric(
@@ -225,6 +226,14 @@ class _QueuePageState extends State<_QueuePage> {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
+                          trailing: song == null
+                              ? null
+                              : TrackConnectionsButton(
+                                  client: widget.client,
+                                  store: playback.mixStore,
+                                  song: song,
+                                  suggestions: playback.queueTracks,
+                                ),
                           subtitle: Text(
                             entry.artist ?? '',
                             maxLines: 1,
@@ -266,6 +275,15 @@ class _QueuePageState extends State<_QueuePage> {
                                 ),
                               widget.trackActions(track),
                             ],
+                            if (track != null &&
+                                (track.source != null ||
+                                    widget.collections == null))
+                              TrackConnectionsButton(
+                                client: widget.client,
+                                store: playback.mixStore,
+                                song: track,
+                                suggestions: playback.queueTracks,
+                              ),
                             if (track?.source != null)
                               SourceDownloadButton(
                                 client: widget.client,
@@ -459,16 +477,36 @@ class _QueuePageState extends State<_QueuePage> {
                               GlassPopupMenuButton<String>(
                                 tooltip: 'Queue actions for ${next.title}',
                                 icon: const AppIcon(Icons.more_horiz_rounded),
-                                enabled: !busy && !playback.strictMix,
+                                enabled:
+                                    !busy &&
+                                    (song != null || !playback.strictMix),
                                 itemBuilder: (_) => [
+                                  if (song != null)
+                                    menuAction(
+                                      'connections',
+                                      'Track connections',
+                                      Icons.link_rounded,
+                                    ),
                                   menuAction(
                                     'remove',
                                     'Remove from queue',
                                     Icons.remove_circle_outline_rounded,
+                                    enabled: !playback.strictMix,
                                   ),
                                 ],
-                                onSelected: (_) =>
-                                    playback.removeUpcoming(index),
+                                onSelected: (action) async {
+                                  if (action == 'connections' && song != null) {
+                                    await openTrackConnections(
+                                      context,
+                                      client: widget.client,
+                                      store: playback.mixStore,
+                                      song: song,
+                                      suggestions: playback.queueTracks,
+                                    );
+                                  } else if (action == 'remove') {
+                                    await playback.removeUpcoming(index);
+                                  }
+                                },
                               ),
                               if (!shuffle && !busy && !playback.strictMix)
                                 ReorderableDragStartListener(

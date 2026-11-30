@@ -8,6 +8,8 @@ import '../../models/library.dart';
 import '../../services/library_collections.dart';
 import '../../services/navidrome_client.dart';
 import '../../services/remote_folder.dart';
+import '../../services/playlist_mix.dart';
+import '../playlists/playlist_mix_editor.dart';
 import '../player/remote_send_action.dart';
 import '../playlists/playlist_dialogs.dart';
 
@@ -66,18 +68,22 @@ class FavoriteButton extends StatelessWidget {
   );
 }
 
-enum _SongAction { favorite, playlist, remove, remote }
+enum _SongAction { favorite, playlist, connections, remove, remote }
 
 class SongActions extends StatelessWidget {
   const SongActions({
     super.key,
     required this.collections,
     required this.song,
+    required this.mixStore,
+    this.suggestions = const [],
     this.onRemove,
     this.enabled = true,
   });
   final LibraryCollections collections;
   final Track song;
+  final MixStore mixStore;
+  final Iterable<Track> suggestions;
   final Future<void> Function()? onRemove;
   final bool enabled;
 
@@ -106,6 +112,10 @@ class SongActions extends StatelessWidget {
             value: _SongAction.playlist,
             child: Text('Add to playlist'),
           ),
+          const PopupMenuItem(
+            value: _SongAction.connections,
+            child: Text('Track connections'),
+          ),
           if (RemoteFolders.instance.destination != null)
             PopupMenuItem(
               value: _SongAction.remote,
@@ -127,6 +137,14 @@ class SongActions extends StatelessWidget {
               );
             case _SongAction.playlist:
               await addSongToPlaylist(context, collections, song);
+            case _SongAction.connections:
+              await openTrackConnections(
+                context,
+                client: collections.client,
+                store: mixStore,
+                song: song,
+                suggestions: suggestions,
+              );
             case _SongAction.remove:
               await collectionAction(context, onRemove!);
             case _SongAction.remote:
