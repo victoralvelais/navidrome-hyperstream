@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:audio_service/audio_service.dart';
@@ -15,6 +16,47 @@ import 'support/fake_player.dart';
 
 class _MixPlayer extends FakePlayer {
   bool failNextInsert = false;
+  bool bufferAfterSeek = false;
+  final states = StreamController<PlayerState>.broadcast();
+
+  @override
+  Stream<PlayerState> get playerStateStream => states.stream;
+
+  @override
+  Future<Duration?> setAudioSource(
+    AudioSource source, {
+    bool preload = true,
+    int? initialIndex,
+    Duration? initialPosition,
+  }) => setAudioSources(
+    [source],
+    preload: preload,
+    initialIndex: initialIndex,
+    initialPosition: initialPosition,
+  );
+
+  @override
+  Future<void> dispose() async {
+    await states.close();
+    await super.dispose();
+  }
+
+  @override
+  Future<void> seek(Duration? position, {int? index}) async {
+    await super.seek(position, index: index);
+    if (bufferAfterSeek) processingState = ProcessingState.buffering;
+  }
+
+  @override
+  int? get nextIndex {
+    final current = currentIndex;
+    if (current == null || loaded.isEmpty) return null;
+    final order = shuffleModeEnabled
+        ? shuffleIndices
+        : List.generate(loaded.last.length, (index) => index);
+    final position = order.indexOf(current);
+    return position + 1 < order.length ? order[position + 1] : null;
+  }
 
   @override
   Future<void> insertAudioSources(int index, List<AudioSource> sources) async {
@@ -261,6 +303,107 @@ void main() {
         2: [mixTrackId(second)],
         3: [mixTrackId(duplicate)],
       });
+    },
+  );
+
+  test('linked cue applies to the first winner in shuffled playback', () async {
+    account.links[mixTrackId(first)] = [
+      TrackConnection(second, 100, const TransitionCue(8000, 1200, 2000)),
+      const TrackConnection(other, 100, TransitionCue(9000, 2400, 3000)),
+    ];
+    store.value = const PlaybackSnapshot(
+      tracks: continuityTracks,
+      coverArtIds: [null, null, null],
+      index: 0,
+      position: Duration.zero,
+      shuffleOrder: [0, 2, 1],
+    );
+    await playback.attachAccount(client, remember: true);
+    final inserted = playback.queue.firstWhere((items) => items.length == 5);
+    await playback.play();
+    await inserted.timeout(const Duration(seconds: 5));
+
+    expect(player.shuffleIndices, [0, 1, 2, 4, 3]);
+    final incoming = player.loaded.last[1] as ClippingAudioSource;
+    expect(incoming.start, const Duration(milliseconds: 1200));
+    expect(player.loaded.last[2], isNot(isA<ClippingAudioSource>()));
+
+    player.position = const Duration(milliseconds: 7900);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    final advanced = playback.mediaItem.firstWhere(
+      (item) => item?.id == second.id,
+    );
+    player.position = const Duration(milliseconds: 8100);
+    await advanced.timeout(const Duration(seconds: 2));
+    expect(player.currentIndex, 1);
+    expect(player.position, Duration.zero);
+
+    await playback.pause();
+    await playback.savePlayback();
+    expect(store.value?.transitions, {0: (8000, 2000)});
+    expect(store.value?.clips, {1: (1200, null)});
+  });
+
+  test('seeking past a linked exit does not advance the queue', () async {
+    account.links[mixTrackId(first)] = [
+      const TrackConnection(other, 100, TransitionCue(8000, 1200)),
+    ];
+    final inserted = playback.queue.firstWhere((items) => items.length == 2);
+    await playback.playAlbum(client, [first], 0);
+    await inserted.timeout(const Duration(seconds: 5));
+    player.position = const Duration(seconds: 7);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+
+    await playback.seek(const Duration(seconds: 9));
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+
+    expect(player.currentIndex, 0);
+    expect(player.position, const Duration(seconds: 9));
+  });
+
+  test(
+    'pausing while the main player buffers a handoff pauses the overlap',
+    () async {
+      await playback.dispose();
+      final mixes = MixStore();
+      player = _MixPlayer();
+      final overlap = _MixPlayer();
+      playback = PlaybackService(
+        player: player,
+        overlapPlayer: () => overlap,
+        mixStore: mixes,
+        random: random,
+        artworkLoader: (_, _) async => null,
+      );
+      mixes.forClient(client).links[mixTrackId(first)] = [
+        const TrackConnection(other, 100, TransitionCue(8000, 1200, 2000)),
+      ];
+      final inserted = playback.queue.firstWhere((items) => items.length == 2);
+      await playback.playAlbum(client, [first], 0);
+      await inserted.timeout(const Duration(seconds: 5));
+
+      player.position = const Duration(seconds: 7);
+      await overlap.events.stream
+          .firstWhere((_) => overlap.playing)
+          .timeout(const Duration(seconds: 2));
+      expect(
+        (overlap.loaded.single.single as ClippingAudioSource).start,
+        const Duration(milliseconds: 1200),
+      );
+      overlap.position = const Duration(milliseconds: 1700);
+      final advanced = playback.mediaItem.firstWhere(
+        (item) => item?.id == other.id,
+      );
+      player.bufferAfterSeek = true;
+      player.position = const Duration(milliseconds: 8100);
+      await advanced.timeout(const Duration(seconds: 2));
+      expect(player.position, const Duration(milliseconds: 1850));
+
+      await playback.pause();
+      final incomingPlaying = overlap.playing;
+      player.processingState = ProcessingState.ready;
+      player.states.add(PlayerState(false, ProcessingState.ready));
+      expect(incomingPlaying, isFalse);
     },
   );
 

@@ -64,7 +64,7 @@ class FavoritesScreen extends StatelessWidget {
                       const SizedBox(height: 16),
                       CollectionPlayControls(
                         trailing: IconButton(
-                          tooltip: 'Track connections',
+                          tooltip: 'Song Transitions',
                           icon: const AppIcon(Icons.link_rounded),
                           onPressed: () => Navigator.of(context).push<void>(
                             MaterialPageRoute(

@@ -114,7 +114,7 @@ class SongActions extends StatelessWidget {
           ),
           const PopupMenuItem(
             value: _SongAction.connections,
-            child: Text('Track connections'),
+            child: Text('Song Transitions'),
           ),
           if (RemoteFolders.instance.destination != null)
             PopupMenuItem(

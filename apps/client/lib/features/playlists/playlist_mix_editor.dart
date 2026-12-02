@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../models/library.dart';
 import '../../services/navidrome_client.dart';
 import '../../services/playlist_mix.dart';
+import 'song_transition_editor.dart';
 
 Future<void> openTrackConnections(
   BuildContext context, {
@@ -40,7 +41,7 @@ class TrackConnectionsButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => IconButton(
-    tooltip: 'Track connections for ${song.title}',
+    tooltip: 'Song Transitions for ${song.title}',
     icon: const Icon(Icons.link_rounded),
     onPressed: () => openTrackConnections(
       context,
@@ -95,12 +96,14 @@ class _PlaylistMixEditorState extends State<PlaylistMixEditor> {
   }
 
   Future<void> _link(Track from, [TrackConnection? existing]) async {
-    final target = existing?.target ?? await _pick('Choose linked track');
+    final target = existing?.target ?? await _pick('Choose the next song');
     if (!mounted || target == null) return;
     final key = mixTrackId(from);
     if (mixTrackId(target) == key) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Choose another track to link.')),
+        const SnackBar(
+          content: Text('Choose another song for this transition.'),
+        ),
       );
       return;
     }
@@ -108,24 +111,32 @@ class _PlaylistMixEditorState extends State<PlaylistMixEditor> {
     final i = links.indexWhere(
       (l) => mixTrackId(l.target) == mixTrackId(target),
     );
-    final values = await _numbers(
+    final result = await showSongTransitionEditor(
       context,
-      title: 'Chance to queue ${target.title}',
-      labels: const ['Chance (%)'],
-      initial: [i < 0 ? '50' : links[i].percent.toString()],
-      validate: (v) {
-        final n = int.tryParse(v.first);
-        return n == null || n < 0 || n > 100
-            ? 'Enter a whole number from 0 to 100.'
-            : null;
-      },
+      from: from,
+      to: target,
+      initial: i < 0 ? null : links[i].cue,
+      percent: i < 0 ? 50 : links[i].percent,
+      crossfadeSupported: widget.store.crossfadeSupported,
     );
-    if (!mounted || values == null) return;
+    if (!mounted || result == null) return;
     await _change(() {
       account.sources[key] = from;
       final list = account.links.putIfAbsent(key, () => []);
-      list.removeWhere((l) => mixTrackId(l.target) == mixTrackId(target));
-      list.add(TrackConnection(target, int.parse(values.first)));
+      final at = list.indexWhere(
+        (l) => mixTrackId(l.target) == mixTrackId(target),
+      );
+      final link = TrackConnection(
+        target,
+        result.$2!,
+        result.$1.isDefault ? null : result.$1,
+      );
+      // Keep the link's place: the first winning link is the one played next.
+      if (at < 0) {
+        list.add(link);
+      } else {
+        list[at] = link;
+      }
     });
   }
 
@@ -133,58 +144,36 @@ class _PlaylistMixEditorState extends State<PlaylistMixEditor> {
     final a = order[i], b = order[i + 1];
     final from = entries[a]!, to = entries[b]!;
     final key = mix.pair(a, b);
-    final cue = mix.cues[key];
     final prior = i == 0 ? null : mix.cues[mix.pair(order[i - 1], a)];
     final next = i + 2 >= order.length
         ? null
         : mix.cues[mix.pair(b, order[i + 2])];
-    final values = await _numbers(
+    final result = await showSongTransitionEditor(
       context,
-      title: 'Edit transition',
-      labels: [
-        'Leave ${from.title} at (seconds)',
-        'Start ${to.title} at (seconds)',
-      ],
-      initial: [
-        _seconds(cue?.exitMs ?? from.duration.inMilliseconds),
-        _seconds(cue?.entryMs ?? 0),
-      ],
-      validate: (v) {
-        final exit = _millis(v[0]), entry = _millis(v[1]);
-        if (exit == null ||
-            entry == null ||
-            !TransitionCue(exit, entry).fits(from, to)) {
-          return 'Use times within both track durations. The exit must be after zero.';
-        }
-        if (exit <= (prior?.entryMs ?? 0) ||
-            (next != null && entry >= next.exitMs)) {
-          return 'Each track must start before its exit.';
+      from: from,
+      to: to,
+      initial: mix.cues[key],
+      crossfadeSupported: widget.store.crossfadeSupported,
+      outgoingStartMs: prior?.entryMs ?? 0,
+      incomingEndMs: next?.exitMs,
+      validate: (cue) {
+        if ((cue.exitMs ?? from.duration.inMilliseconds) <=
+                (prior?.entryMs ?? 0) ||
+            (next?.exitMs != null && cue.entryMs >= next!.exitMs!)) {
+          return 'Each song must start before its exit.';
         }
         return null;
       },
     );
-    if (!mounted || values == null) return;
-    await _change(
-      () => mix.cues[key] = TransitionCue(
-        _millis(values[0])!,
-        _millis(values[1])!,
-      ),
-    );
+    if (!mounted || result == null) return;
+    await _change(() {
+      if (result.$1.isDefault) {
+        mix.cues.remove(key);
+      } else {
+        mix.cues[key] = result.$1;
+      }
+    });
   }
-
-  static int? _millis(String text) {
-    final seconds = double.tryParse(text.trim());
-    if (seconds == null ||
-        !seconds.isFinite ||
-        seconds < 0 ||
-        seconds > 31536000) {
-      return null;
-    }
-    return (seconds * 1000).round();
-  }
-
-  static String _seconds(int ms) =>
-      (ms / 1000).toStringAsFixed(ms % 1000 == 0 ? 0 : 3);
 
   @override
   Widget build(BuildContext context) {
@@ -200,7 +189,7 @@ class _PlaylistMixEditorState extends State<PlaylistMixEditor> {
       appBar: AppBar(
         title: Text(
           widget.playlist == null
-              ? 'Track connections'
+              ? 'Song Transitions'
               : '${widget.playlist!.name} mix',
         ),
       ),
@@ -220,19 +209,19 @@ class _PlaylistMixEditorState extends State<PlaylistMixEditor> {
                       'Mix settings apply the next time you start this playlist on this device.',
                     ),
                     SwitchListTile(
-                      title: const Text('Allow linked tracks'),
+                      title: const Text('Allow Song Transitions'),
                       value: mix.connections && !(editable && mix.strict),
                       onChanged: editable && mix.strict
                           ? null
                           : (v) => _change(() => mix.connections = v),
                     ),
                     Text(
-                      'Track connections',
+                      'Song Transitions',
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                   ],
                   const Text(
-                    'Choose a recording to edit its links across your library. Each queued occurrence gets one chance to add each linked track when it plays.',
+                    'Pair a song with what plays next anywhere in your library. Each time the first song is queued, each pairing gets one chance to play next, using its cue points and crossfade.',
                   ),
                   TextButton(
                     onPressed: () async {
@@ -258,10 +247,12 @@ class _PlaylistMixEditorState extends State<PlaylistMixEditor> {
                     for (final link in links)
                       ListTile(
                         title: Text(link.target.title),
-                        subtitle: Text('${link.percent}% chance'),
+                        subtitle: Text(
+                          '${link.percent}% chance · ${describeTransition(link.cue)}',
+                        ),
                         onTap: () => _link(selected, link),
                         trailing: IconButton(
-                          tooltip: 'Remove link',
+                          tooltip: 'Remove Song Transition',
                           icon: const Icon(Icons.close),
                           onPressed: () => _change(() {
                             links.remove(link);
@@ -275,14 +266,14 @@ class _PlaylistMixEditorState extends State<PlaylistMixEditor> {
                       ),
                     TextButton(
                       onPressed: () => _link(selected),
-                      child: const Text('Add linked track'),
+                      child: const Text('Add Song Transition'),
                     ),
                   ],
                   if (editable)
                     SwitchListTile(
                       title: const Text('Strict manual sequence'),
                       subtitle: const Text(
-                        'Keep this order on shuffle and play the timed transitions.',
+                        'Keep this order on shuffle and play its Song Transitions.',
                       ),
                       value: mix.strict,
                       onChanged: (v) => _change(() => mix.strict = v),
@@ -329,11 +320,7 @@ class _PlaylistMixEditorState extends State<PlaylistMixEditor> {
                     title: Text(
                       'Transition to ${entries[order[i + 1]]!.title}',
                     ),
-                    subtitle: Text(
-                      cue == null
-                          ? 'At track end'
-                          : 'Exit ${_seconds(cue.exitMs)} s · Enter ${_seconds(cue.entryMs)} s',
-                    ),
+                    subtitle: Text(describeTransition(cue)),
                     onTap: () => _cue(order, i),
                     trailing: cue == null
                         ? null
@@ -353,59 +340,6 @@ class _PlaylistMixEditorState extends State<PlaylistMixEditor> {
   }
 }
 
-Future<List<String>?> _numbers(
-  BuildContext context, {
-  required String title,
-  required List<String> labels,
-  required List<String> initial,
-  required String? Function(List<String>) validate,
-}) {
-  final values = List<String>.of(initial);
-  String? error;
-  return showDialog<List<String>>(
-    context: context,
-    builder: (context) => StatefulBuilder(
-      builder: (context, refresh) => AlertDialog(
-        title: Text(title),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (final (i, label) in labels.indexed)
-                TextFormField(
-                  initialValue: values[i],
-                  keyboardType: const TextInputType.numberWithOptions(
-                    decimal: true,
-                  ),
-                  decoration: InputDecoration(labelText: label),
-                  onChanged: (v) => values[i] = v,
-                ),
-              if (error != null) Text(error!),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final message = validate(values);
-              if (message != null) {
-                refresh(() => error = message);
-                return;
-              }
-              Navigator.pop(context, values);
-            },
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    ),
-  );
-}
-
 class PlaylistConnectionsSwitch extends StatelessWidget {
   const PlaylistConnectionsSwitch({
     super.key,
@@ -422,7 +356,7 @@ class PlaylistConnectionsSwitch extends StatelessWidget {
     final mix = store.forClient(client).playlist(mixKey);
     return StatefulBuilder(
       builder: (context, refresh) => SwitchListTile(
-        title: const Text('Allow linked tracks'),
+        title: const Text('Allow Song Transitions'),
         value: mix.connections,
         onChanged: (value) async {
           refresh(() => mix.connections = value);

@@ -9,14 +9,20 @@ import 'navidrome_client.dart';
 String mixTrackId(Track track) =>
     jsonEncode([track.source?.sourceId, track.source?.trackId ?? track.id]);
 
+/// A Song Transition: when [percent] wins its single draw for a queued
+/// occurrence of the source song, [target] is queued next and played with the
+/// optional [cue] (exit, entry and crossfade). Stored as a "link" for
+/// compatibility with saved Track connections.
 class TrackConnection {
-  const TrackConnection(this.target, this.percent);
+  const TrackConnection(this.target, this.percent, [this.cue]);
   final Track target;
   final int percent;
+  final TransitionCue? cue;
 
   Map<String, dynamic> toJson() => {
     'percent': percent,
     'target': _trackJson(target),
+    if (cue != null && !cue!.isDefault) 'cue': cue!.toJson(),
   };
 }
 
@@ -35,15 +41,48 @@ Map<String, dynamic> _trackJson(Track track) => {
   'source': track.source?.toJson(),
 };
 
+/// Default overlap offered by the Song Transitions editor. Saved transitions
+/// without a crossfade (including every cue saved before crossfades existed)
+/// remain hard cuts.
+const kDefaultCrossfadeMs = 6000;
+const kMaxCrossfadeMs = 12000;
+
 class TransitionCue {
-  const TransitionCue(this.exitMs, this.entryMs);
-  final int exitMs;
+  const TransitionCue(this.exitMs, this.entryMs, [this.fadeMs = 0]);
+
+  /// Where the outgoing song stops, in its own timeline; null plays it to the end.
+  final int? exitMs;
+
+  /// Where the incoming song starts, in its own timeline.
   final int entryMs;
+
+  /// Length of the audible overlap ending at [exitMs]; 0 is a hard cut.
+  final int fadeMs;
+
+  bool get isDefault => exitMs == null && entryMs == 0 && fadeMs == 0;
+
   bool fits(Track from, Track to) =>
-      exitMs > 0 &&
-      exitMs <= from.duration.inMilliseconds &&
+      (exitMs == null ||
+          exitMs! > 0 && exitMs! <= from.duration.inMilliseconds) &&
       entryMs >= 0 &&
-      entryMs < to.duration.inMilliseconds;
+      (entryMs == 0 || entryMs < to.duration.inMilliseconds) &&
+      fadeMs >= 0 &&
+      fadeMs <= kMaxCrossfadeMs;
+
+  List<int?> toJson() => [exitMs, entryMs, if (fadeMs > 0) fadeMs];
+
+  /// Reads `[exit, entry]` (older saves) and `[exit|null, entry, fade]`.
+  static TransitionCue? fromJson(Object? value) {
+    if (value is! List || value.length < 2 || value.length > 3) return null;
+    final exit = value[0], entry = value[1];
+    final fade = value.length > 2 ? value[2] : 0;
+    if ((exit != null && exit is! int) || entry is! int || fade is! int) {
+      return null;
+    }
+    if (entry < 0 || fade < 0 || fade > kMaxCrossfadeMs) return null;
+    if (exit != null && exit <= 0) return null;
+    return TransitionCue(exit as int?, entry, fade);
+  }
 }
 
 class PlaylistMix {
@@ -76,7 +115,7 @@ class PlaylistMix {
     'strict': strict,
     'connections': connections,
     'order': order,
-    'cues': cues.map((k, v) => MapEntry(k, [v.exitMs, v.entryMs])),
+    'cues': cues.map((k, v) => MapEntry(k, v.toJson())),
   };
 
   PlaylistMix();
@@ -85,8 +124,8 @@ class PlaylistMix {
     connections = data['connections'] != false;
     order = List<String>.from(data['order'] as List);
     for (final e in (data['cues'] as Map<String, dynamic>).entries) {
-      final times = e.value as List;
-      cues[e.key] = TransitionCue(times[0] as int, times[1] as int);
+      final cue = TransitionCue.fromJson(e.value);
+      if (cue != null) cues[e.key] = cue;
     }
   }
 }
@@ -119,6 +158,7 @@ class AccountMix {
                 saved: true,
               ),
               item['percent'] as int,
+              TransitionCue.fromJson(item['cue']),
             ),
       ];
     }
@@ -138,6 +178,9 @@ class MixStore {
   final _accounts = <String, AccountMix>{};
   Future<void> _pending = Future.value();
   String? notice;
+
+  /// Set by the playback service when this device can overlap two songs.
+  bool crossfadeSupported = false;
 
   AccountMix forClient(NavidromeClient client) {
     final key = sha256

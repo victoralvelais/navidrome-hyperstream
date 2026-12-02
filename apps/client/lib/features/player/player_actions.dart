@@ -193,7 +193,7 @@ class _NowPlayingTrackActionsState extends State<NowPlayingTrackActions> {
         onSelected: _select,
         itemBuilder: (_) => [
           menuAction('mix', 'Instant Mix', Icons.auto_awesome_rounded),
-          menuAction('connections', 'Track connections', Icons.link_rounded),
+          menuAction('connections', 'Song Transitions', Icons.link_rounded),
           menuAction(
             'album',
             'Show album',

@@ -134,7 +134,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(playback.queue.value.map((item) => item.id), ['seed', 'next']);
       await open();
-      final connections = find.text('Track connections');
+      final connections = find.text('Song Transitions');
       expect(
         tester.getCenter(connections).dy,
         greaterThan(tester.getCenter(find.text('Instant Mix')).dy),
@@ -149,7 +149,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(PlaylistMixEditor), findsOneWidget);
       expect(find.text('First song · Change source'), findsOneWidget);
-      expect(find.text('Add linked track'), findsOneWidget);
+      expect(find.text('Add Song Transition'), findsOneWidget);
       expect(playback.queue.value.map((item) => item.id), ['seed', 'next']);
       await tester.pageBack();
       currentTrack.value = track;
@@ -208,12 +208,12 @@ void main() {
     );
     await tester.tap(find.byTooltip('Song actions for Source song'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Track connections'));
+    await tester.tap(find.text('Song Transitions'));
     await tester.pumpAndSettle();
     expect(find.byType(PlaylistMixEditor), findsOneWidget);
     expect(find.text('Source song · Change source'), findsOneWidget);
     expect(find.widgetWithText(ListTile, 'Target song'), findsOneWidget);
-    expect(find.text('37% chance'), findsOneWidget);
+    expect(find.text('37% chance · At song end · Hard cut'), findsOneWidget);
   });
 
   testWidgets('an open glass sheet responds to Reduce Transparency', (

@@ -49,6 +49,7 @@ class PlaybackService extends BaseAudioHandler {
     SourceException? Function(SourceReference)? sourceFailure,
     ValueListenable<Map<String, SourcePlaybackInfo>>? sourcePlaybackInfo,
     PlaybackDiagnostics? diagnostics,
+    AudioPlayer Function()? overlapPlayer,
     this.sourceLoadTimeout = const Duration(seconds: 90),
   }) : _player = player ?? AudioPlayer(),
        diagnostics = diagnostics ?? PlaybackDiagnostics.instance,
@@ -68,6 +69,19 @@ class PlaybackService extends BaseAudioHandler {
         sourcePlaybackInfo ?? MusicSources.instance.playbackInfo;
     _sourcePlaybackInfo.addListener(_publishSourceInfo);
     _storeFactory = playbackStore;
+    // Song Transition crossfades need a second native player. The iOS
+    // (AVPlayer) and Windows (MediaPlayer) backends both support independent
+    // instances; elsewhere, or with an injected test player, cue points still
+    // apply but transitions are hard cuts.
+    _overlapFactory =
+        overlapPlayer ??
+        (player == null && (Platform.isIOS || Platform.isWindows)
+            ? () => AudioPlayer(
+                handleInterruptions: false,
+                handleAudioSessionActivation: false,
+              )
+            : null);
+    this.mixStore.crossfadeSupported = _overlapFactory != null;
     _listenTracker = ListenTracker(
       elapsed: listeningClock ?? () => _listeningClock.elapsed,
       now: listeningTime ?? DateTime.now,
@@ -174,6 +188,19 @@ class PlaybackService extends BaseAudioHandler {
   bool _allowConnections = true;
   Map<int, (int, int?)> _clips = const {};
   Map<int, List<String>> _linkHistory = const {};
+  Map<int, (int?, int)> _transitions = const {};
+  late final AudioPlayer Function()? _overlapFactory;
+  AudioPlayer? _overlap;
+  Timer? _transitionTimer;
+  _FadeStage _fadeStage = _FadeStage.idle;
+  int? _fadeIndex;
+  int _fadeEpoch = 0;
+  bool _mainAttenuated = false;
+  Duration? _lastTransitionPosition;
+  int? _lastTransitionIndex;
+
+  /// Whether Song Transitions can overlap songs on this device.
+  bool get supportsCrossfade => _overlapFactory != null;
   bool _insertingLinks = false;
   AccountMix? _accountMix;
   final songPlaybackSettings = ValueNotifier(const SongPlaybackSettings());
@@ -190,7 +217,9 @@ class PlaybackService extends BaseAudioHandler {
   List<Track> _listeningTracks = const [];
   int? _listeningIndex;
   int _listeningGeneration = 0;
-  bool _seeking = false;
+  int _seekDepth = 0;
+  bool get _seeking => _seekDepth > 0;
+  int _pauseDepth = 0;
   bool _disposed = false;
   Future<void> _settingsPending = Future.value();
   bool get supportsMixing => Platform.isIOS;
@@ -299,6 +328,7 @@ class PlaybackService extends BaseAudioHandler {
       allowConnections: _allowConnections,
       clips: _clips,
       linkHistory: _linkHistory,
+      transitions: _transitions,
       tracks: _listeningTracks,
       coverArtIds: _queueCovers,
       index: index,
@@ -674,16 +704,20 @@ class PlaybackService extends BaseAudioHandler {
     if (index < 0 || index >= sequence.length) return Future.value();
     final tracks = [for (final key in sequence) entries[key]!];
     final clips = <int, (int, int?)>{};
+    final transitions = <int, (int?, int)>{};
     for (var i = 0; i + 1 < tracks.length; i++) {
       final cue = mix.cues[mix.pair(sequence[i], sequence[i + 1])];
       final start = clips[i]?.$1 ?? 0;
       if (cue == null ||
           !cue.fits(tracks[i], tracks[i + 1]) ||
-          cue.exitMs <= start) {
+          (cue.exitMs != null && cue.exitMs! <= start)) {
         continue;
       }
-      clips[i] = (start, cue.exitMs);
+      // Strict exits are built into the native clip; only the overlap is
+      // left to the transition engine.
+      if (cue.exitMs != null) clips[i] = (start, cue.exitMs);
       if (cue.entryMs > 0) clips[i + 1] = (cue.entryMs, null);
+      if (cue.fadeMs > 0) transitions[i] = (null, cue.fadeMs);
     }
     final first = fromRow ? sequence.indexOf(entries.keys.elementAt(index)) : 0;
     return _loadQueue(
@@ -693,6 +727,7 @@ class PlaybackService extends BaseAudioHandler {
       strictMix: true,
       allowConnections: false,
       clips: clips,
+      transitions: transitions,
     );
   }
 
@@ -729,15 +764,18 @@ class PlaybackService extends BaseAudioHandler {
     bool strictMix = false,
     bool allowConnections = true,
     Map<int, (int, int?)> clips = const {},
+    Map<int, (int?, int)> transitions = const {},
   }) {
     if (tracks.isEmpty || index < 0 || index >= tracks.length) {
       return Future.value();
     }
+    _cancelFade();
     _strictMix = restored?.strictMix ?? strictMix;
     _accountMix = mixStore.forClient(client);
     _allowConnections = restored?.allowConnections ?? allowConnections;
     _clips = restored?.clips ?? clips;
     _linkHistory = restored?.linkHistory ?? const {};
+    _transitions = restored?.transitions ?? transitions;
     if (shuffle) index = _random.nextInt(tracks.length);
     final watch = Stopwatch()..start();
     diagnostics.record(
@@ -763,6 +801,7 @@ class PlaybackService extends BaseAudioHandler {
           strictMix: _strictMix,
           allowConnections: _allowConnections,
           clips: _clips,
+          transitions: _transitions,
           tracks: List.unmodifiable(tracks),
           coverArtIds: List.unmodifiable(
             tracks.map((track) => track.coverArt ?? coverArtId),
@@ -1021,12 +1060,26 @@ class PlaybackService extends BaseAudioHandler {
     if (ancestors.contains(key)) return;
     final chain = [...ancestors, key];
     _linkHistory = {..._linkHistory, index: chain};
-    final targets = [
+    final chosen = [
       for (final link in connections)
         if (!chain.contains(mixTrackId(link.target)) &&
             _random.nextInt(100) < link.percent)
-          link.target,
+          link,
     ];
+    final targets = [for (final link in chosen) link.target];
+    // The first chosen song plays next, so its Song Transition cue applies.
+    final saved = chosen.isEmpty ? null : chosen.first.cue;
+    final cue = saved != null && saved.fits(source, chosen.first.target)
+        ? saved
+        : null;
+    final entry = cue != null && cue.entryMs > 0 ? cue.entryMs : null;
+    final ownClip = _clips[index];
+    final exitMs = cue?.exitMs;
+    final exit =
+        exitMs != null && exitMs > (ownClip?.$1 ?? 0) && ownClip?.$2 == null
+        ? exitMs
+        : null;
+    final fade = cue?.fadeMs ?? 0;
     if (targets.length + _listeningTracks.length > 100000) return;
     if (targets.isEmpty) {
       _scheduleCheckpoint();
@@ -1044,7 +1097,12 @@ class PlaybackService extends BaseAudioHandler {
         _restoredOrder?.insertAfter = index;
         await _player.insertAudioSources(index + 1, [
           for (final (i, t) in targets.indexed)
-            _audioSource(client, t, items[i], null),
+            _audioSource(
+              client,
+              t,
+              items[i],
+              i == 0 && entry != null ? (entry, null) : null,
+            ),
         ]);
         if (revision != _revision || _disposed || error.value != null) return;
         _requestedArtwork.removeWhere((i) => i > index);
@@ -1052,6 +1110,16 @@ class PlaybackService extends BaseAudioHandler {
           for (final e in _linkHistory.entries)
             (e.key > index ? e.key + targets.length : e.key): e.value,
           for (var i = 0; i < targets.length; i++) index + 1 + i: chain,
+        };
+        int shift(int i) => i > index ? i + targets.length : i;
+        _clips = {
+          for (final e in _clips.entries) shift(e.key): e.value,
+          if (entry != null) index + 1: (entry, null),
+        };
+        _transitions = {
+          for (final e in _transitions.entries)
+            if (e.key != index) shift(e.key): e.value,
+          if (exit != null || fade > 0) index: (exit, fade),
         };
         _listeningTracks = List.of(_listeningTracks)
           ..insertAll(index + 1, targets);
@@ -1075,6 +1143,352 @@ class PlaybackService extends BaseAudioHandler {
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // Song Transitions.
+  //
+  // The main player owns the queue, the system session and listen credit.
+  // During an overlap the incoming song (from its entry cue) plays on a second
+  // native player while the outgoing song fades out on the main player. When
+  // the outgoing song reaches its exit the main player moves to the incoming
+  // row at the overlap player's position and the overlap player stops. Any
+  // failure, skip, seek out of the window, edit or reload falls back to the
+  // existing hard cut at the cue points.
+
+  static const _transitionTick = Duration(milliseconds: 40);
+
+  void _quiet(Future<void> future) =>
+      unawaited(future.then((_) {}, onError: (Object _) {}));
+
+  void _syncTransitionTimer() {
+    final wanted =
+        !_disposed &&
+        (_transitions.isNotEmpty || _fadeStage != _FadeStage.idle);
+    if (wanted) {
+      _transitionTimer ??= Timer.periodic(
+        _transitionTick,
+        (_) => _checkTransition(),
+      );
+    } else {
+      _transitionTimer?.cancel();
+      _transitionTimer = null;
+    }
+  }
+
+  int _segmentLength(int index) {
+    final clip = _clips[index];
+    final total = _listeningTracks[index].duration.inMilliseconds;
+    return (clip?.$2 ?? total) - (clip?.$1 ?? 0);
+  }
+
+  /// The outgoing row's end in the player's timeline, whether the service must
+  /// advance there itself (an exit cue that is not built into the clip), and
+  /// the usable overlap length.
+  (Duration, bool, Duration)? _transitionPlan(int index) {
+    final transition = _transitions[index];
+    if (transition == null ||
+        index + 1 >= _listeningTracks.length ||
+        _player.nextIndex != index + 1) {
+      return null;
+    }
+    final duration = _player.duration;
+    if (duration == null || duration <= Duration.zero) return null;
+    var end = duration;
+    var enforce = false;
+    if (transition.$1 case final exit?) {
+      final relative = Duration(milliseconds: exit - (_clips[index]?.$1 ?? 0));
+      if (relative > Duration.zero && relative < duration) {
+        end = relative;
+        enforce = true;
+      }
+    }
+    // Never overlap more than half of either song's audible segment.
+    final limit = min(end.inMilliseconds, _segmentLength(index + 1)) ~/ 2;
+    var fade = Duration(milliseconds: min(transition.$2, limit));
+    if (fade < const Duration(milliseconds: 500)) fade = Duration.zero;
+    return (end, enforce, fade);
+  }
+
+  /// Overlaps play Navidrome library streams only. Other sources resolve
+  /// through a single provider session, so they keep the cue-point hard cut.
+  bool _canOverlap(int incoming) =>
+      _overlapFactory != null && _listeningTracks[incoming].source == null;
+
+  void _checkTransition() {
+    // A pending seek can still report the old position or already the new row.
+    if (_disposed || _seeking || _fadeStage == _FadeStage.handoff) return;
+    final index = _player.currentIndex;
+    final fading = _fadeIndex;
+    if (_fadeStage == _FadeStage.playing &&
+        fading != null &&
+        index == fading + 1 &&
+        !_loading &&
+        error.value == null) {
+      // The main player reached the outgoing song's end by itself.
+      unawaited(_handoff(index!));
+      return;
+    }
+    if (_fadeStage != _FadeStage.idle && index != fading) _cancelFade();
+    if (_loading ||
+        _insertingLinks ||
+        error.value != null ||
+        index == null ||
+        index >= _listeningTracks.length) {
+      if (error.value != null || _loading) _cancelFade();
+      _lastTransitionPosition = null;
+      return;
+    }
+    final position = _player.position;
+    final previous = index == _lastTransitionIndex
+        ? _lastTransitionPosition
+        : null;
+    _lastTransitionIndex = index;
+    _lastTransitionPosition = position;
+    final plan = _transitionPlan(index);
+    if (plan == null) {
+      _cancelFade();
+      return;
+    }
+    final (end, enforce, fade) = plan;
+    final remaining = end - position;
+    _syncOverlapPlaying();
+    if (fade > Duration.zero && _canOverlap(index + 1)) {
+      switch (_fadeStage) {
+        case _FadeStage.idle
+            when remaining > Duration.zero &&
+                remaining <= fade + const Duration(seconds: 12):
+          _prepareOverlap(index);
+        case _FadeStage.ready
+            when _player.playing &&
+                remaining <= fade &&
+                remaining > const Duration(milliseconds: 300):
+          _startOverlap();
+        case _FadeStage.playing:
+          if (remaining > fade + const Duration(milliseconds: 750)) {
+            _cancelFade(); // Seeked back out of the overlap.
+          } else {
+            _applyFade(1 - remaining.inMilliseconds / fade.inMilliseconds);
+          }
+        default:
+          break;
+      }
+    }
+    // Only a crossing advances: seeking past an exit leaves the song playing.
+    if (enforce &&
+        _player.playing &&
+        previous != null &&
+        previous < end &&
+        position >= end) {
+      if (_fadeStage == _FadeStage.playing) {
+        unawaited(_handoff(index + 1, advance: true));
+      } else {
+        _cancelFade();
+        unawaited(
+          _seekCommand(() => _player.seek(Duration.zero, index: index + 1)),
+        );
+      }
+    }
+  }
+
+  void _prepareOverlap(int index) {
+    final client = _listeningClient;
+    final incoming = index + 1;
+    if (client == null || incoming >= queue.value.length) return;
+    final epoch = ++_fadeEpoch;
+    _fadeIndex = index;
+    _fadeStage = _FadeStage.loading;
+    bool current() => epoch == _fadeEpoch && _fadeStage == _FadeStage.loading;
+    unawaited(() async {
+      try {
+        final overlap = _overlap ?? _createOverlap();
+        final source = _audioSource(
+          client,
+          _listeningTracks[incoming],
+          queue.value[incoming],
+          _clips[incoming],
+        );
+        final settings = _incomingSettings(incoming)!;
+        await overlap.setVolume(0);
+        if (!current()) return;
+        await _applyOverlapSettings(overlap, settings, current);
+        if (!current()) return;
+        await overlap.setAudioSource(source);
+        if (current()) _fadeStage = _FadeStage.ready;
+      } on Object {
+        if (epoch == _fadeEpoch) _failOverlap();
+      }
+    }());
+  }
+
+  AudioPlayer _createOverlap() {
+    final overlap = _overlap = _overlapFactory!();
+    _subscriptions.add(overlap.errorStream.listen((_) => _failOverlap()));
+    return overlap;
+  }
+
+  SongPlaybackSettings? _incomingSettings(int incoming) {
+    final client = _listeningClient;
+    final track = trackAt(incoming);
+    if (client == null || track == null) return null;
+    return songPlaybackStore.get(SongPlaybackStore.keyFor(client, track));
+  }
+
+  Future<void> _applyOverlapSettings(
+    AudioPlayer overlap,
+    SongPlaybackSettings value,
+    bool Function() current,
+  ) async {
+    if (overlap.supportsPitchControl &&
+        overlap.preservesPitch != value.keepPitch) {
+      await overlap.setPreservesPitch(value.keepPitch);
+    }
+    if (current() && overlap.speed != value.speed) {
+      await overlap.setSpeed(value.speed);
+    }
+  }
+
+  void _startOverlap() {
+    final overlap = _overlap;
+    final fading = _fadeIndex;
+    if (overlap == null || fading == null || _pauseDepth > 0) return;
+    final epoch = _fadeEpoch;
+    _fadeStage = _FadeStage.playing;
+    _mainAttenuated = true;
+    // The saved choice can change after preparation (a repeated song).
+    final settings = _incomingSettings(fading + 1);
+    if (settings != null) {
+      unawaited(
+        _applyOverlapSettings(
+          overlap,
+          settings,
+          () => epoch == _fadeEpoch,
+        ).then(
+          (_) {},
+          onError: (Object _) {
+            if (epoch == _fadeEpoch) _failOverlap();
+          },
+        ),
+      );
+    }
+    _playOverlap(overlap);
+  }
+
+  void _playOverlap(AudioPlayer overlap) {
+    final epoch = _fadeEpoch;
+    unawaited(
+      overlap.play().then(
+        (_) {},
+        onError: (Object _) {
+          if (epoch == _fadeEpoch) _failOverlap();
+        },
+      ),
+    );
+  }
+
+  /// Gives up on this occurrence's overlap, keeping the hard cut. The stage
+  /// stays unavailable until the row changes or the user seeks, so a broken
+  /// helper is not retried on every tick.
+  void _failOverlap() {
+    if (_fadeStage == _FadeStage.idle || _fadeStage == _FadeStage.unavailable) {
+      return;
+    }
+    final handingOff = _fadeStage == _FadeStage.handoff;
+    final index = _fadeIndex;
+    _cancelFade();
+    if (!handingOff) {
+      _fadeStage = _FadeStage.unavailable;
+      _fadeIndex = index;
+    }
+  }
+
+  /// Immediately quiets the helper when the main player is paused or
+  /// interrupted. A handoff in progress is abandoned to the main player.
+  void _silenceOverlap() {
+    if (_fadeStage == _FadeStage.handoff) {
+      _cancelFade();
+      return;
+    }
+    final overlap = _overlap;
+    if (_fadeStage == _FadeStage.playing &&
+        overlap != null &&
+        overlap.playing) {
+      _quiet(overlap.pause());
+    }
+  }
+
+  /// Equal-power curve so the overlap keeps a steady perceived loudness.
+  void _applyFade(double progress) {
+    final overlap = _overlap;
+    if (overlap == null) return;
+    final p = progress.clamp(0.0, 1.0) * pi / 2;
+    final level = preferences.volume;
+    _quiet(_player.setVolume(level * cos(p)));
+    _quiet(overlap.setVolume(level * sin(p)));
+  }
+
+  void _syncOverlapPlaying() {
+    final overlap = _overlap;
+    if (overlap == null || _fadeStage != _FadeStage.playing) return;
+    if (!_player.playing || _pauseDepth > 0) {
+      _silenceOverlap();
+    } else if (!overlap.playing) {
+      _playOverlap(overlap);
+    }
+  }
+
+  Future<void> _handoff(int incoming, {bool advance = false}) async {
+    final overlap = _overlap;
+    if (overlap == null) return;
+    final epoch = _fadeEpoch;
+    _fadeStage = _FadeStage.handoff;
+    try {
+      // Not awaited: the seek must be issued before any user command can run,
+      // so cancelling a handoff never leaves a stale seek still to be sent.
+      _quiet(_player.setVolume(0));
+      // The incoming song is already audible on the overlap player. Bring the
+      // queue to the same point, allowing a little time for the seek.
+      final limit = Duration(milliseconds: max(0, _segmentLength(incoming)));
+      var target = overlap.position + const Duration(milliseconds: 150);
+      if (target > limit) target = limit;
+      await _seekCommand(
+        () => _player.seek(target, index: advance ? incoming : null),
+      );
+      if (epoch != _fadeEpoch) return;
+      await _player.playerStateStream
+          .firstWhere((s) => s.processingState == ProcessingState.ready)
+          .timeout(const Duration(seconds: 4));
+      if (epoch != _fadeEpoch) return;
+      // A short equal-power swap hides the small offset left by the seek.
+      final level = preferences.volume;
+      for (var step = 1; step <= 4; step++) {
+        final p = step / 4 * pi / 2;
+        _quiet(_player.setVolume(level * sin(p)));
+        _quiet(overlap.setVolume(level * cos(p)));
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        if (epoch != _fadeEpoch) return;
+      }
+    } on Object {
+      // Fall through: restore the main player at full level.
+    } finally {
+      if (epoch == _fadeEpoch) _cancelFade();
+    }
+  }
+
+  void _cancelFade() {
+    final stage = _fadeStage;
+    _fadeEpoch++;
+    _fadeStage = _FadeStage.idle;
+    _fadeIndex = null;
+    final overlap = _overlap;
+    if (stage != _FadeStage.idle && overlap != null) {
+      _quiet(overlap.setVolume(0));
+      _quiet(overlap.stop());
+    }
+    if (_mainAttenuated) {
+      _mainAttenuated = false;
+      if (!_disposed) _quiet(_player.setVolume(preferences.volume));
+    }
+  }
+
   void _publishItem() {
     if (_loading || _insertingLinks) return;
     _syncSongSettings();
@@ -1089,7 +1503,10 @@ class PlaybackService extends BaseAudioHandler {
   }
 
   void _publishState() {
+    // Interruptions pause the main player without going through pause().
+    if (!_player.playing) _silenceOverlap();
     if (_insertingLinks) return;
+    _syncTransitionTimer();
     _checkSleepTimer();
     _publishItem();
     _syncListening();
@@ -1266,12 +1683,14 @@ class PlaybackService extends BaseAudioHandler {
 
   Future<void> _seekCommand(Future<void> Function() command) async {
     final previousSongKey = _activeSongKey;
-    _seeking = true;
+    _seekDepth++;
+    // A jump is not a crossing of the exit cue.
+    _lastTransitionPosition = null;
     _syncListening();
     try {
       await _command(command);
     } finally {
-      _seeking = false;
+      _seekDepth--;
       _publishItem();
       if (canEditSongSettings && _activeSongKey != previousSongKey) {
         await _queueSongSettings();
@@ -1279,6 +1698,12 @@ class PlaybackService extends BaseAudioHandler {
       _publishState();
       _scheduleCheckpoint();
     }
+  }
+
+  /// A user's seek or skip supersedes any prepared, fading or handoff work.
+  Future<void> _userSeek(Future<void> Function() command) {
+    _cancelFade();
+    return _seekCommand(command);
   }
 
   void _abandonLoad() {
@@ -1291,6 +1716,7 @@ class PlaybackService extends BaseAudioHandler {
 
   void _reportFailure([Object? failure]) {
     if (_disposed || _resettingPlayback) return;
+    _cancelFade();
     _needsPlaybackReset = true;
     // Some native failures arrive on the error stream before (or without)
     // completing the load call. Free the serialized queue so a retry can reach
@@ -1562,7 +1988,14 @@ class PlaybackService extends BaseAudioHandler {
     if (error.value != null) {
       error.value = 'Playback paused. Press Play to retry.';
     }
-    await _command(_player.pause);
+    _pauseDepth++;
+    try {
+      final paused = _command(_player.pause);
+      _silenceOverlap();
+      await paused;
+    } finally {
+      _pauseDepth--;
+    }
     _publishState();
   }
 
@@ -1578,17 +2011,18 @@ class PlaybackService extends BaseAudioHandler {
         milliseconds: position.inMilliseconds.clamp(0, duration),
       );
     }
-    await _seekCommand(() => _player.seek(position));
+    await _userSeek(() => _player.seek(position));
   }
 
   @override
   Future<void> skipToNext() async {
+    if (_player.hasNext) _cancelFade();
     if (_insertingLinks) {
       final revision = _revision;
       await _pending;
       if (revision != _revision) return;
     }
-    if (!_loading && _player.hasNext) await _seekCommand(_player.seekToNext);
+    if (!_loading && _player.hasNext) await _userSeek(_player.seekToNext);
   }
 
   @override
@@ -1599,7 +2033,7 @@ class PlaybackService extends BaseAudioHandler {
       if (revision != _revision) return;
     }
     if (_loading || mediaItem.value == null || error.value != null) return;
-    await _seekCommand(() async {
+    await _userSeek(() async {
       final index = _player.currentIndex ?? 0;
       final previous =
           _player.position < const Duration(seconds: 3) && _player.hasPrevious;
@@ -1641,6 +2075,7 @@ class PlaybackService extends BaseAudioHandler {
           allowConnections: saved.allowConnections,
           clips: saved.clips,
           linkHistory: saved.linkHistory,
+          transitions: saved.transitions,
           coverArtIds: saved.coverArtIds,
           index: index,
           position: Duration.zero,
@@ -1652,7 +2087,7 @@ class PlaybackService extends BaseAudioHandler {
       return;
     }
     if (!_loading && index >= 0 && index < queue.value.length) {
-      await _seekCommand(() => _player.seek(Duration.zero, index: index));
+      await _userSeek(() => _player.seek(Duration.zero, index: index));
     }
   }
 
@@ -1671,6 +2106,8 @@ class PlaybackService extends BaseAudioHandler {
       return Future.value();
     }
     final revision = ++_revision;
+    _cancelFade();
+    _lastTransitionPosition = null;
     _requestedArtwork.clear();
     _syncListening();
     _playWhenReady = _player.playing;
@@ -1682,6 +2119,8 @@ class PlaybackService extends BaseAudioHandler {
       final tracks = List<Track>.of(_listeningTracks);
       final covers = List<String?>.of(_queueCovers);
       final histories = List.generate(tracks.length, (i) => _linkHistory[i]);
+      final rows = List.generate(tracks.length, (i) => i);
+      _cancelFade();
       try {
         if (to == null) {
           await _player.removeAudioSourceAt(from);
@@ -1689,18 +2128,30 @@ class PlaybackService extends BaseAudioHandler {
           tracks.removeAt(from);
           covers.removeAt(from);
           histories.removeAt(from);
+          rows.removeAt(from);
         } else {
           await _player.moveAudioSource(from, to);
           items.insert(to, items.removeAt(from));
           tracks.insert(to, tracks.removeAt(from));
           covers.insert(to, covers.removeAt(from));
           histories.insert(to, histories.removeAt(from));
+          rows.insert(to, rows.removeAt(from));
         }
         if (revision != _revision) return;
         _listeningTracks = tracks;
         _queueCovers = covers;
         _linkHistory = {
           for (final (i, history) in histories.indexed) i: ?history,
+        };
+        // Entry clips stay with their song. A transition survives only while
+        // the same song still follows it.
+        final clips = _clips, transitions = _transitions;
+        _clips = {for (final (i, row) in rows.indexed) i: ?clips[row]};
+        _transitions = {
+          for (final (i, row) in rows.indexed)
+            if (transitions[row] case final value?
+                when i + 1 < rows.length && rows[i + 1] == row + 1)
+              i: value,
         };
         // The current song has not changed; preserve its listen progress.
         _listeningIndex = _player.currentIndex;
@@ -1737,6 +2188,7 @@ class PlaybackService extends BaseAudioHandler {
   Future<void> stop() => reset();
 
   Future<void> reset({bool clearSaved = true}) {
+    _cancelFade();
     _abandonLoad();
     _selectSongSettings(null);
     _cancelReconnect();
@@ -1794,6 +2246,11 @@ class PlaybackService extends BaseAudioHandler {
     for (final subscription in _subscriptions) {
       await subscription.cancel();
     }
+    _transitionTimer?.cancel();
+    _transitionTimer = null;
+    _cancelFade();
+    await _overlap?.dispose();
+    _overlap = null;
     await _player.dispose();
     error.dispose();
     settingsError.dispose();
@@ -1805,6 +2262,8 @@ class PlaybackService extends BaseAudioHandler {
     preferences.dispose();
   }
 }
+
+enum _FadeStage { idle, loading, ready, playing, handoff, unavailable }
 
 /// just_audio reshuffles during native loads. Keep the saved traversal through
 /// those loads; only an explicit user shuffle generates a fresh order.

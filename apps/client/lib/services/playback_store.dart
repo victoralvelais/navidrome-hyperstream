@@ -24,6 +24,7 @@ class PlaybackSnapshot {
     this.allowConnections = true,
     this.clips = const {},
     this.linkHistory = const {},
+    this.transitions = const {},
   });
 
   final List<Track> tracks;
@@ -40,6 +41,10 @@ class PlaybackSnapshot {
   // Each linked occurrence inherits its chain of sources. Evaluating a row
   // adds its own identity, preventing duplicate draws and cyclic expansion.
   final Map<int, List<String>> linkHistory;
+  // Song Transitions from a queue row to the following row: an optional exit
+  // in the outgoing song's own timeline (enforced by the player service when
+  // the row is not already clipped there) and a crossfade length (0 = cut).
+  final Map<int, (int?, int)> transitions;
 
   Duration get safePosition {
     final clip = clips[index];
@@ -87,8 +92,21 @@ class PlaybackSnapshot {
         linkHistory.keys.any((i) => i < 0 || i >= tracks.length)) {
       throw const FormatException('Invalid mix state');
     }
+    for (final e in transitions.entries) {
+      if (e.key < 0 ||
+          e.key >= tracks.length ||
+          e.value.$2 < 0 ||
+          e.value.$2 > 60000 ||
+          (e.value.$1 != null &&
+              (e.value.$1! <= 0 ||
+                  e.value.$1! > tracks[e.key].duration.inMilliseconds))) {
+        throw const FormatException('Invalid song transition');
+      }
+    }
     for (final e in clips.entries) {
-      if (!strictMix ||
+      // Linked songs may start at their Song Transition entry cue; only strict
+      // mixes clip song ends.
+      if ((!strictMix && e.value.$2 != null) ||
           e.key < 0 ||
           e.key >= tracks.length ||
           e.value.$1 < 0 ||
@@ -186,6 +204,7 @@ class FilePlaybackStore implements PlaybackStore {
         _last!.strictMix != snapshot.strictMix ||
         _last!.allowConnections != snapshot.allowConnections ||
         !mapEquals(_last!.clips, snapshot.clips) ||
+        !mapEquals(_last!.transitions, snapshot.transitions) ||
         !listEquals(_last!.coverArtIds, snapshot.coverArtIds) ||
         !listEquals(_last!.shuffleOrder, snapshot.shuffleOrder);
     if (changed) {
@@ -243,6 +262,10 @@ String _encodeQueue((String, PlaybackSnapshot) value) => jsonEncode({
     for (final e in value.$2.clips.entries)
       e.key.toString(): [e.value.$1, e.value.$2],
   },
+  'transitions': {
+    for (final e in value.$2.transitions.entries)
+      e.key.toString(): [e.value.$1, e.value.$2],
+  },
   ...value.$2.progress,
   'shuffleOrder': value.$2.shuffleOrder,
   'coverArtIds': value.$2.coverArtIds,
@@ -294,6 +317,11 @@ String _encodeQueue((String, PlaybackSnapshot) value) => jsonEncode({
       for (final e in (data['clips'] as Map<String, dynamic>? ?? {}).entries)
         int.parse(e.key): (e.value[0] as int, e.value[1] as int?),
     },
+    transitions: {
+      for (final e
+          in (data['transitions'] as Map<String, dynamic>? ?? {}).entries)
+        int.parse(e.key): (e.value[0] as int?, e.value[1] as int),
+    },
     tracks: List.unmodifiable(
       entries.map(
         (e) => Track.fromJson(e as Map<String, dynamic>, saved: true),
@@ -320,6 +348,7 @@ PlaybackSnapshot _withProgress(
     allowConnections: queue.allowConnections,
     clips: queue.clips,
     linkHistory: queue.linkHistory,
+    transitions: queue.transitions,
     coverArtIds: queue.coverArtIds,
     shuffleOrder: queue.shuffleOrder,
     index: data['index'] as int,

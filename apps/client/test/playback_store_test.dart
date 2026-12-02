@@ -158,4 +158,35 @@ void main() {
     expect(restored.linkHistory, isEmpty);
     expect(restored.safePosition, const Duration(seconds: 3));
   });
+
+  test(
+    'persists a linked transition and refreshes changed fade settings',
+    () async {
+      final original = savedQueue();
+      PlaybackSnapshot checkpoint(int fadeMs) => PlaybackSnapshot(
+        tracks: original.tracks,
+        coverArtIds: original.coverArtIds,
+        index: 1,
+        position: const Duration(seconds: 3),
+        clips: const {1: (1200, null)},
+        transitions: {0: (8000, fadeMs), 1: (null, 3000)},
+      );
+
+      await store.write(checkpoint(2000));
+      final reader = FilePlaybackStore(
+        client,
+        directory: () async => directory,
+      );
+      final restored = (await reader.read())!;
+      expect(restored.clips, {1: (1200, null)});
+      expect(restored.transitions, {0: (8000, 2000), 1: (null, 3000)});
+      expect(restored.safePosition, const Duration(seconds: 3));
+
+      await store.write(checkpoint(2500));
+      expect((await reader.read())?.transitions, {
+        0: (8000, 2500),
+        1: (null, 3000),
+      });
+    },
+  );
 }

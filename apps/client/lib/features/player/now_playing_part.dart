@@ -484,7 +484,7 @@ class _QueuePageState extends State<_QueuePage> {
                                   if (song != null)
                                     menuAction(
                                       'connections',
-                                      'Track connections',
+                                      'Song Transitions',
                                       Icons.link_rounded,
                                     ),
                                   menuAction(

@@ -296,7 +296,7 @@ class _NowPlayingState extends State<_NowPlaying> {
                   else if (track != null)
                     tile(
                       icon: Icons.link_rounded,
-                      title: 'Track connections',
+                      title: 'Song Transitions',
                       onTap: () => openTrackConnections(
                         context,
                         client: widget.client,
