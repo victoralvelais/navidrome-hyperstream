@@ -44,19 +44,10 @@ class OutputButton extends StatelessWidget {
                 ),
               );
             }
-            return UiKitView(
-              key: ValueKey((
-                dark,
-                scheme.onSurface.toARGB32(),
-                scheme.primary.toARGB32(),
-              )),
-              viewType: 'dev.hyperstream/audio_route_picker',
-              creationParams: {
-                'dark': dark,
-                'tint': scheme.onSurface.toARGB32(),
-                'activeTint': scheme.primary.toARGB32(),
-              },
-              creationParamsCodec: const StandardMessageCodec(),
+            return _RoutePicker(
+              dark: dark,
+              tint: scheme.onSurface.toARGB32(),
+              activeTint: scheme.primary.toARGB32(),
             );
           },
         ),
@@ -77,6 +68,67 @@ class OutputButton extends StatelessWidget {
     }
     return const SizedBox.shrink();
   }
+}
+
+/// Keeps one AVRoutePickerView alive while its colors change. The artwork
+/// palette tweens on track changes, so colors must never determine the native
+/// view's identity: recreating a UIKit view visibly flickers.
+class _RoutePicker extends StatefulWidget {
+  const _RoutePicker({
+    required this.dark,
+    required this.tint,
+    required this.activeTint,
+  });
+  final bool dark;
+  final int tint, activeTint;
+  @override
+  State<_RoutePicker> createState() => _RoutePickerState();
+}
+
+class _RoutePickerState extends State<_RoutePicker> {
+  static const _viewType = 'dev.hyperstream/audio_route_picker';
+  MethodChannel? _channel;
+
+  Map<String, Object> get _appearance => {
+    'dark': widget.dark,
+    'tint': widget.tint,
+    'activeTint': widget.activeTint,
+  };
+
+  void _created(int id) {
+    _channel = MethodChannel('$_viewType/$id');
+    // Colors may have changed while UIKit was still creating the view.
+    _update();
+  }
+
+  @override
+  void didUpdateWidget(_RoutePicker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.dark != widget.dark ||
+        oldWidget.tint != widget.tint ||
+        oldWidget.activeTint != widget.activeTint) {
+      _update();
+    }
+  }
+
+  // Messages are delivered in send order, so the latest colors win.
+  Future<void> _update() async {
+    try {
+      await _channel?.invokeMethod<void>('update', _appearance);
+    } on PlatformException {
+      // A tint refresh is cosmetic; the picker remains usable.
+    } on MissingPluginException {
+      // The native view can leave while an update is in flight.
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => UiKitView(
+    viewType: _viewType,
+    onPlatformViewCreated: _created,
+    creationParams: _appearance,
+    creationParamsCodec: const StandardMessageCodec(),
+  );
 }
 
 class AudioOutputsSheet extends StatefulWidget {

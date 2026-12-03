@@ -62,6 +62,26 @@ class SourceStreamProxy {
     );
   }
 
+  /// Resolves [track] into the media cache playback uses, so a caller can
+  /// report failure before changing the queue. [abort] only abandons this
+  /// wait; shared resolution continues and is reused by playback.
+  Future<void> preflight(SourceReference track, Future<void> abort) async {
+    final id = '${track.sourceId}/${track.trackId}';
+    final media = _resolve(id, track, _media, _closed.future);
+    final cancelled = Completer<void>();
+    unawaited(
+      abort.then((_) {
+        if (!cancelled.isCompleted) {
+          cancelled.completeError(
+            const SourceException('Playback cancelled.', retryable: false),
+          );
+        }
+      }),
+    );
+    unawaited(media.then((_) {}, onError: (Object _) {}));
+    await Future.any<void>([media, cancelled.future]);
+  }
+
   Future<SourceStreamMedia> _resolve(
     String id,
     SourceReference track,

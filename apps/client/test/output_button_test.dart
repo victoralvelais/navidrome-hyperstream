@@ -136,67 +136,144 @@ void main() {
   );
 
   testWidgets(
-    'native output picker is outside glass filters and receives both theme colors',
+    'native output picker keeps its view when the player palette changes',
     (tester) async {
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform_views,
-        (_) async => null,
-      );
+      final initialCreate = Completer<void>();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final created = <int, Object?>{};
+      final disposed = <int>[];
+      final updates = <int, List<MethodCall>>{};
+      messenger.setMockMethodCallHandler(SystemChannels.platform_views, (
+        call,
+      ) async {
+        if (call.method == 'create') {
+          final arguments = call.arguments as Map;
+          final id = arguments['id'] as int;
+          final bytes = arguments['params'] as Uint8List;
+          created[id] = const StandardMessageCodec().decodeMessage(
+            ByteData.sublistView(bytes),
+          );
+          final channel = MethodChannel('${arguments['viewType']}/$id');
+          final calls = updates[id] = [];
+          messenger.setMockMethodCallHandler(channel, (update) async {
+            calls.add(update);
+            return null;
+          });
+          addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+          if (created.length == 1) await initialCreate.future;
+        }
+        if (call.method == 'dispose') disposed.add(call.arguments as int);
+        return null;
+      });
       addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        () => messenger.setMockMethodCallHandler(
           SystemChannels.platform_views,
           null,
         ),
       );
       var taps = 0;
-      for (final brightness in [Brightness.light, Brightness.dark]) {
-        final theme = hyperstreamTheme(brightness);
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: theme,
-            home: Scaffold(
-              body: Center(
-                child: GlassSurface(
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const OutputButton(),
-                      IconButton(
-                        tooltip: 'Music volume',
-                        onPressed: () => taps++,
-                        icon: const Icon(Icons.volume_up),
-                      ),
-                    ],
+      final initialTheme = hyperstreamTheme(Brightness.dark);
+      final themes = [
+        initialTheme,
+        initialTheme.copyWith(
+          colorScheme: initialTheme.colorScheme.copyWith(
+            onSurface: Colors.pink.shade100,
+            primary: Colors.pink.shade400,
+          ),
+        ),
+        initialTheme.copyWith(
+          colorScheme: initialTheme.colorScheme.copyWith(
+            onSurface: Colors.teal.shade100,
+            primary: Colors.teal.shade400,
+          ),
+        ),
+        hyperstreamTheme(Brightness.light),
+      ];
+      Map<String, Object> appearance(ThemeData theme) => {
+        'dark': theme.brightness == Brightness.dark,
+        'tint': theme.colorScheme.onSurface.toARGB32(),
+        'activeTint': theme.colorScheme.primary.toARGB32(),
+      };
+      Future<void> showPicker(ThemeData theme, {bool obscured = false}) =>
+          tester.pumpWidget(
+            MaterialApp(
+              theme: theme,
+              themeAnimationDuration: Duration.zero,
+              home: Scaffold(
+                body: Center(
+                  child: GlassSurface(
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        OutputButton(obscured: obscured),
+                        IconButton(
+                          tooltip: 'Music volume',
+                          onPressed: () => taps++,
+                          icon: const Icon(Icons.volume_up),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-        );
-        await tester.pumpAndSettle();
-        final native = find.byType(UiKitView);
-        expect(native, findsOneWidget);
+          );
+      await showPicker(themes[0]);
+      final id = created.keys.single;
+      expect(created[id], appearance(themes[0]));
+
+      // Artwork can update several times while UIKit is creating the view.
+      await showPicker(themes[1]);
+      await showPicker(themes[2]);
+      expect(created.keys, [id]);
+      expect(disposed, isEmpty);
+      expect(updates[id], isEmpty);
+      initialCreate.complete();
+      await tester.pumpAndSettle();
+      expect(updates[id]!.single.method, 'update');
+      expect(updates[id]!.single.arguments, appearance(themes[2]));
+
+      await showPicker(themes[1]);
+      await showPicker(themes[2]);
+      await showPicker(themes[3]);
+      expect(created.keys, [id]);
+      expect(disposed, isEmpty);
+      expect(updates[id]!.skip(1).map((call) => call.arguments), [
+        appearance(themes[1]),
+        appearance(themes[2]),
+        appearance(themes[3]),
+      ]);
+
+      final native = find.byType(UiKitView);
+      final volume = find.byTooltip('Music volume');
+      expect(native, findsOneWidget);
+      for (final control in [native, volume]) {
         expect(
-          find.ancestor(of: native, matching: find.byType(BackdropFilter)),
+          find.ancestor(of: control, matching: find.byType(BackdropFilter)),
           findsNothing,
         );
-        expect(
-          find.ancestor(
-            of: find.byTooltip('Music volume'),
-            matching: find.byType(BackdropFilter),
-          ),
-          findsNothing,
-        );
-        final params = tester.widget<UiKitView>(native).creationParams as Map;
-        expect(params['dark'], brightness == Brightness.dark);
-        expect(params['tint'], theme.colorScheme.onSurface.toARGB32());
-        expect(params['activeTint'], theme.colorScheme.primary.toARGB32());
-        await tester.tap(find.byTooltip('Music volume'));
-        expect(tester.takeException(), isNull);
       }
-      expect(taps, 2);
+      await tester.tap(volume);
+      expect(taps, 1);
+
+      await showPicker(themes[3], obscured: true);
+      await tester.pumpAndSettle();
+      expect(native, findsNothing);
+      expect(disposed, [id]);
+      await showPicker(themes[1], obscured: true);
+      expect(created.keys, [id]);
+      expect(updates[id], hasLength(4));
+      await showPicker(themes[2]);
+      await tester.pumpAndSettle();
+      expect(native, findsOneWidget);
+      expect(created, hasLength(2));
+      final restoredId = created.keys.last;
+      expect(created[restoredId], appearance(themes[2]));
+      expect(updates[restoredId]!.single.arguments, appearance(themes[2]));
       await tester.pumpWidget(const SizedBox());
       await tester.pump();
+      expect(disposed, orderedEquals(created.keys));
+      expect(tester.takeException(), isNull);
     },
     variant: TargetPlatformVariant({TargetPlatform.iOS}),
   );

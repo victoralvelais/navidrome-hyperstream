@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:hyperstream_client/models/source_reference.dart';
 import 'package:hyperstream_client/services/mornye_provider.dart';
 import 'package:hyperstream_client/services/mornye_sources.dart';
@@ -189,7 +191,18 @@ void main() {
           },
         };
       };
-      final provider = MornyeProvider(sources, 'soundcloud', proxy);
+      final provider = MornyeProvider(
+        sources,
+        'soundcloud',
+        proxy,
+        linkClient: () => MockClient((request) async {
+          expect(request.url.toString(), 'https://on.soundcloud.com/example');
+          expect(request.followRedirects, false);
+          return http.Response('', 302, headers: {
+            'location': 'https://soundcloud.com/artist/redirected?si=tracking',
+          });
+        }),
+      );
       for (final link in [
         'https://soundcloud.com/artist/track?utm_source=test',
         'https://www.soundcloud.com/track/remix#t=3',
@@ -208,7 +221,7 @@ void main() {
         'https://soundcloud.com/artist/track',
         'https://soundcloud.com/track/remix',
         'https://soundcloud.com/artist/remix',
-        'https://on.soundcloud.com/example',
+        'https://soundcloud.com/artist/redirected',
       ]);
       for (final link in [
         'http://soundcloud.com/artist/track',

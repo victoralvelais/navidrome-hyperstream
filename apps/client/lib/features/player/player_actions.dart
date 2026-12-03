@@ -46,117 +46,15 @@ class _NowPlayingTrackActionsState extends State<NowPlayingTrackActions> {
       _busy = true;
       _action = action;
     });
-    await collectionAction(context, () async {
-      switch (action) {
-        case 'remote':
-          await sendSongToRemote(context, collections.client, song);
-        case 'mix':
-          final tracks = await collections.client.instantMix(song.id);
-          if (mounted) {
-            await widget.playback.playAlbum(collections.client, [
-              song,
-              ...tracks,
-            ], 0);
-          }
-        case 'connections':
-          await openTrackConnections(
-            context,
-            client: collections.client,
-            store: widget.playback.mixStore,
-            song: song,
-            suggestions: widget.playback.queueTracks,
-          );
-        case 'album':
-        case 'artist':
-          final track =
-              (action == 'album' ? song.albumId : song.artistId) == null
-              ? await collections.client.song(song.id)
-              : song;
-          if (!mounted) return;
-          if (action == 'album') {
-            if (track.albumId == null) {
-              throw const NavidromeException(
-                'This server did not provide an album link.',
-              );
-            }
-            widget.onAlbum?.call(
-              Album(
-                id: track.albumId!,
-                name: track.album,
-                artist: track.artist,
-                coverArt: track.coverArt,
-              ),
-            );
-          } else {
-            if (track.artistId == null) {
-              throw const NavidromeException(
-                'This server did not provide an artist link.',
-              );
-            }
-            widget.onArtist?.call(
-              Artist(id: track.artistId!, name: track.artist),
-            );
-          }
-        case 'favorite':
-          await collections.toggleSong(song);
-        case 'rating':
-          final rating = await showGlassSheet<int>(
-            context: context,
-            builder: (context) => SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    'Rating',
-                    style: Theme.of(context).textTheme.headlineSmall,
-                  ),
-                  const SizedBox(height: 12),
-                  for (var rating = 5; rating >= 0; rating--)
-                    ListTile(
-                      title: Text(
-                        rating == 0
-                            ? 'No rating'
-                            : '$rating ${rating == 1 ? 'star' : 'stars'}',
-                      ),
-                      leading: AppIcon(
-                        rating == 0
-                            ? Icons.star_border_rounded
-                            : Icons.star_rounded,
-                      ),
-                      trailing: collections.rating(song) == rating
-                          ? const AppIcon(Icons.check_rounded)
-                          : null,
-                      onTap: () => Navigator.pop(context, rating),
-                    ),
-                ],
-              ),
-            ),
-          );
-          if (rating != null) await collections.rate(song, rating);
-        case 'playlist':
-          await addSongToPlaylist(context, collections, song);
-        case 'share':
-          final text = '${song.title} — ${song.artist}\n${song.album}';
-          try {
-            if (defaultTargetPlatform == TargetPlatform.iOS) {
-              await shareAudioFile(context, collections.client, song);
-            } else {
-              await Clipboard.setData(ClipboardData(text: text));
-              if (mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Song details copied.')),
-                );
-              }
-            }
-          } on NavidromeException {
-            rethrow;
-          } on Object {
-            throw const NavidromeException(
-              'Could not share this song. Try again.',
-            );
-          }
-      }
-    });
+    await runNowPlayingSongAction(
+      context,
+      action,
+      song: song,
+      playback: widget.playback,
+      collections: collections,
+      onAlbum: widget.onAlbum,
+      onArtist: widget.onArtist,
+    );
     if (mounted) setState(() => _busy = false);
   }
 
@@ -238,6 +136,124 @@ class _NowPlayingTrackActionsState extends State<NowPlayingTrackActions> {
       );
     },
   );
+}
+
+/// The song actions shared by the compact menu (queue rows) and Now Playing's
+/// More panel, so both offer identical, source-aware behavior.
+Future<void> runNowPlayingSongAction(
+  BuildContext context,
+  String action, {
+  required Track song,
+  required PlaybackService playback,
+  required LibraryCollections collections,
+  ValueChanged<Album>? onAlbum,
+  ValueChanged<Artist>? onArtist,
+}) async {
+  await collectionAction(context, () async {
+    switch (action) {
+      case 'remote':
+        await sendSongToRemote(context, collections.client, song);
+      case 'mix':
+        final tracks = await collections.client.instantMix(song.id);
+        if (context.mounted) {
+          await playback.playAlbum(collections.client, [song, ...tracks], 0);
+        }
+      case 'connections':
+        await openTrackConnections(
+          context,
+          client: collections.client,
+          store: playback.mixStore,
+          song: song,
+          suggestions: playback.queueTracks,
+        );
+      case 'album':
+      case 'artist':
+        final track = (action == 'album' ? song.albumId : song.artistId) == null
+            ? await collections.client.song(song.id)
+            : song;
+        if (!context.mounted) return;
+        if (action == 'album') {
+          if (track.albumId == null) {
+            throw const NavidromeException(
+              'This server did not provide an album link.',
+            );
+          }
+          onAlbum?.call(
+            Album(
+              id: track.albumId!,
+              name: track.album,
+              artist: track.artist,
+              coverArt: track.coverArt,
+            ),
+          );
+        } else {
+          if (track.artistId == null) {
+            throw const NavidromeException(
+              'This server did not provide an artist link.',
+            );
+          }
+          onArtist?.call(Artist(id: track.artistId!, name: track.artist));
+        }
+      case 'favorite':
+        await collections.toggleSong(song);
+      case 'rating':
+        final rating = await showGlassSheet<int>(
+          context: context,
+          builder: (context) => SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'Rating',
+                  style: Theme.of(context).textTheme.headlineSmall,
+                ),
+                const SizedBox(height: 12),
+                for (var rating = 5; rating >= 0; rating--)
+                  ListTile(
+                    title: Text(
+                      rating == 0
+                          ? 'No rating'
+                          : '$rating ${rating == 1 ? 'star' : 'stars'}',
+                    ),
+                    leading: AppIcon(
+                      rating == 0
+                          ? Icons.star_border_rounded
+                          : Icons.star_rounded,
+                    ),
+                    trailing: collections.rating(song) == rating
+                        ? const AppIcon(Icons.check_rounded)
+                        : null,
+                    onTap: () => Navigator.pop(context, rating),
+                  ),
+              ],
+            ),
+          ),
+        );
+        if (rating != null) await collections.rate(song, rating);
+      case 'playlist':
+        await addSongToPlaylist(context, collections, song);
+      case 'share':
+        final text = '${song.title} — ${song.artist}\n${song.album}';
+        try {
+          if (defaultTargetPlatform == TargetPlatform.iOS) {
+            await shareAudioFile(context, collections.client, song);
+          } else {
+            await Clipboard.setData(ClipboardData(text: text));
+            if (context.mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Song details copied.')),
+              );
+            }
+          }
+        } on NavidromeException {
+          rethrow;
+        } on Object {
+          throw const NavidromeException(
+            'Could not share this song. Try again.',
+          );
+        }
+    }
+  });
 }
 
 PopupMenuItem<String> menuAction(

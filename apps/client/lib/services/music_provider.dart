@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 
 import '../models/library.dart';
 import '../models/source_reference.dart';
+import 'music_link.dart';
 import 'playback_diagnostics.dart';
 
 class SourceException implements Exception {
@@ -122,6 +123,24 @@ class MonochromeProvider implements MusicProvider {
 
   @override
   Future<SourceSearch> search(String query, {Future<void>? abort}) async {
+    // Links are never sent as search text; only release links can be opened.
+    final pasted = PastedLink.parse(query);
+    if (pasted != null) {
+      if (pasted case MusicLink(
+        builtIn: true,
+        kind: MusicLinkKind.album,
+        id: final release?,
+      )) {
+        final opened = await openRelease(release, abort: abort);
+        return SourceSearch(tracks: const [], albums: [?opened.collection]);
+      }
+      throw SourceException(
+        pasted is UnsupportedLink
+            ? pasted.message
+            : 'Choose the matching source for this music link.',
+        retryable: false,
+      );
+    }
     final data = await _json(
       _uri(['search'], {'q': query.trim()}),
       cancelled: abort,
@@ -153,11 +172,31 @@ class MonochromeProvider implements MusicProvider {
         'The selected source changed. Search for this album again.',
       );
     }
-    final data = await _json(_uri(['releases', _id(album.id)]));
+    return (await openRelease(album.id)).tracks;
+  }
+
+  /// Loads one validated release. Browsing sorts by disc/track and rejects
+  /// repeated IDs; a [pasted] link keeps the API's order and repeats, like
+  /// other pasted collections.
+  Future<OpenedLink> openRelease(
+    String releaseId, {
+    Future<void>? abort,
+    bool pasted = false,
+  }) async {
+    const incomplete = SourceException(
+      'The complete album could not be loaded. Try again before playing or importing it.',
+    );
+    final String requested;
+    try {
+      requested = _id(releaseId);
+    } on FormatException {
+      throw incomplete;
+    }
+    final data = await _json(_uri(['releases', requested]), cancelled: abort);
     try {
       final release = _album(data);
       final values = data['tracks'] as List;
-      if (release.id != album.id ||
+      if (release.id != requested ||
           values.isEmpty ||
           (release.trackCount != null && release.trackCount != values.length)) {
         throw const FormatException();
@@ -165,18 +204,22 @@ class MonochromeProvider implements MusicProvider {
       final tracks = values
           .map((value) => _track(value as Map<String, dynamic>, album: release))
           .toList();
-      if (tracks.map((track) => track.id).toSet().length != tracks.length) {
-        throw const FormatException();
+      if (!pasted) {
+        if (tracks.map((track) => track.id).toSet().length != tracks.length) {
+          throw const FormatException();
+        }
+        tracks.sort((a, b) {
+          final disc = a.source!.disc.compareTo(b.source!.disc);
+          return disc == 0 ? (a.number ?? 0).compareTo(b.number ?? 0) : disc;
+        });
       }
-      tracks.sort((a, b) {
-        final disc = a.source!.disc.compareTo(b.source!.disc);
-        return disc == 0 ? (a.number ?? 0).compareTo(b.number ?? 0) : disc;
-      });
-      return List.unmodifiable(tracks);
-    } on Object {
-      throw const SourceException(
-        'The complete album could not be loaded. Try again before playing or importing it.',
+      return (
+        track: null,
+        collection: release,
+        tracks: List<Track>.unmodifiable(tracks),
       );
+    } on Object {
+      throw incomplete;
     }
   }
 

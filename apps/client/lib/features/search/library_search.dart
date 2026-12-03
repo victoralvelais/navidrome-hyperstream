@@ -6,6 +6,7 @@ import 'dart:async';
 
 import 'discover_page.dart';
 import 'external_music_page.dart';
+import 'music_link_result.dart';
 import 'online_search_toggle.dart';
 import '../../widgets/pull_to_refresh.dart';
 import '../../widgets/glass_surface.dart';
@@ -15,6 +16,7 @@ import 'package:flutter/material.dart';
 
 import '../../models/library.dart';
 import '../../services/library_collections.dart';
+import '../../services/music_link.dart';
 import '../../services/music_sources.dart';
 import '../../services/navidrome_client.dart';
 import '../../services/playback_service.dart';
@@ -70,6 +72,9 @@ class _LibrarySearchState extends State<LibrarySearch> {
   bool get _previewLibrary =>
       _online && _filter == _SearchPage.all && !_expandedLibrary;
 
+  /// A pasted URL is opened through its own source, never searched as text.
+  PastedLink? _link;
+
   void _toggleOnline(bool value) {
     // Online augments the current library request; toggling it must not reset
     // library results, pagination, focus, or an in-flight library response.
@@ -114,6 +119,7 @@ class _LibrarySearchState extends State<LibrarySearch> {
     final revision = ++_revision;
     setState(() {
       _query = query;
+      _link = PastedLink.parse(query);
       _expandedLibrary = false;
       _albums.clear();
       _songs.clear();
@@ -122,10 +128,10 @@ class _LibrarySearchState extends State<LibrarySearch> {
       _moreAlbums = false;
       _moreSongs = false;
       _moreArtists = false;
-      _busy = query.isNotEmpty;
+      _busy = query.isNotEmpty && _link == null;
     });
     if (_scroll.hasClients) _scroll.jumpTo(0);
-    if (query.isNotEmpty) {
+    if (query.isNotEmpty && _link == null) {
       _debounce = Timer(
         const Duration(milliseconds: 350),
         () => _load(revision),
@@ -135,7 +141,7 @@ class _LibrarySearchState extends State<LibrarySearch> {
 
   void _submit() {
     FocusScope.of(context).unfocus();
-    if (_online) {
+    if (_online || _link != null) {
       setState(() => ++_onlineRefresh);
     }
     if (_debounce?.isActive ?? false) {
@@ -146,7 +152,10 @@ class _LibrarySearchState extends State<LibrarySearch> {
 
   Future<void> _load(int revision, {_SearchPage page = _SearchPage.all}) async {
     final query = _query;
-    if (query.isEmpty || _loadingRevision == revision) return;
+    // Music URLs are never sent to Navidrome as search text.
+    if (query.isEmpty || _link != null || _loadingRevision == revision) {
+      return;
+    }
     _loadingRevision = revision;
     setState(() {
       _busy = true;
@@ -326,6 +335,7 @@ class _LibrarySearchState extends State<LibrarySearch> {
           ),
         ),
         if (widget.onSongSelected == null &&
+            _link == null &&
             (_query.isNotEmpty || !widget.discover))
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
@@ -377,7 +387,7 @@ class _LibrarySearchState extends State<LibrarySearch> {
           builder: (context, playing) => PullToRefresh(
             onRefresh: () async {
               _debounce?.cancel();
-              if (_online) {
+              if (_online || _link != null) {
                 setState(() => ++_onlineRefresh);
               }
               await _load(++_revision);
@@ -388,204 +398,228 @@ class _LibrarySearchState extends State<LibrarySearch> {
               keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
               slivers: [
                 _header(),
-                if (_online && _query.isNotEmpty)
-                  SliverToBoxAdapter(child: _heading('Library')),
-                if (_query.isEmpty)
-                  SliverToBoxAdapter(
-                    child: _message(
-                      'Find your next listen. Search albums and songs in your Navidrome library.',
-                      icon: Icons.manage_search_rounded,
+                if (_link case final link?)
+                  widget.onSongSelected != null
+                      ? SliverToBoxAdapter(
+                          child: _message(
+                            'Links can’t be added here. Search your library by name.',
+                          ),
+                        )
+                      : MusicLinkResult(
+                          key: ValueKey('music-link:$_query'),
+                          link: link,
+                          client: widget.client,
+                          playback: widget.playback,
+                          sources: widget.sources,
+                          refreshRevision: _onlineRefresh,
+                          sliver: true,
+                        )
+                else ...[
+                  if (_online && _query.isNotEmpty)
+                    SliverToBoxAdapter(child: _heading('Library')),
+                  if (_query.isEmpty)
+                    SliverToBoxAdapter(
+                      child: _message(
+                        widget.onSongSelected != null
+                            ? 'Find your next listen. Search albums and songs in your Navidrome library.'
+                            : 'Find your next listen. Search your library, or paste a music link to play it.',
+                        icon: Icons.manage_search_rounded,
+                      ),
                     ),
-                  ),
-                if ((_filter == _SearchPage.all ||
-                        _filter == _SearchPage.artists) &&
-                    _artists.isNotEmpty) ...[
-                  SliverToBoxAdapter(child: _heading('Artists')),
-                  SliverList.builder(
-                    itemCount: _previewLibrary
-                        ? _artists.length.clamp(0, 3)
-                        : _artists.length,
-                    itemBuilder: (_, index) => ArtistRow(
-                      artist: _artists[index],
+                  if ((_filter == _SearchPage.all ||
+                          _filter == _SearchPage.artists) &&
+                      _artists.isNotEmpty) ...[
+                    SliverToBoxAdapter(child: _heading('Artists')),
+                    SliverList.builder(
+                      itemCount: _previewLibrary
+                          ? _artists.length.clamp(0, 3)
+                          : _artists.length,
+                      itemBuilder: (_, index) => ArtistRow(
+                        artist: _artists[index],
+                        client: widget.client,
+                        onTap: () {
+                          FocusScope.of(context).unfocus();
+                          widget.onArtistSelected?.call(_artists[index]);
+                        },
+                      ),
+                    ),
+                    if (_moreArtists && !_previewLibrary)
+                      SliverToBoxAdapter(
+                        child: TextButton(
+                          onPressed: _busy
+                              ? null
+                              : () =>
+                                    _load(_revision, page: _SearchPage.artists),
+                          child: const Text('More artists'),
+                        ),
+                      ),
+                  ],
+                  if ((_filter == _SearchPage.all ||
+                          _filter == _SearchPage.albums) &&
+                      _albums.isNotEmpty) ...[
+                    SliverToBoxAdapter(child: _heading('Albums')),
+                    AlbumGrid(
+                      albums: _previewLibrary
+                          ? _albums.take(4).toList()
+                          : _albums,
                       client: widget.client,
-                      onTap: () {
+                      onSelected: (album) {
                         FocusScope.of(context).unfocus();
-                        widget.onArtistSelected?.call(_artists[index]);
+                        widget.onAlbumSelected(album);
                       },
                     ),
-                  ),
-                  if (_moreArtists && !_previewLibrary)
+                  ],
+                  if ((_filter == _SearchPage.all ||
+                          _filter == _SearchPage.albums) &&
+                      _moreAlbums &&
+                      !_previewLibrary)
                     SliverToBoxAdapter(
                       child: TextButton(
                         onPressed: _busy
                             ? null
-                            : () => _load(_revision, page: _SearchPage.artists),
-                        child: const Text('More artists'),
+                            : () => _load(_revision, page: _SearchPage.albums),
+                        child: const Text('More albums'),
                       ),
                     ),
-                ],
-                if ((_filter == _SearchPage.all ||
-                        _filter == _SearchPage.albums) &&
-                    _albums.isNotEmpty) ...[
-                  SliverToBoxAdapter(child: _heading('Albums')),
-                  AlbumGrid(
-                    albums: _previewLibrary
-                        ? _albums.take(4).toList()
-                        : _albums,
-                    client: widget.client,
-                    onSelected: (album) {
-                      FocusScope.of(context).unfocus();
-                      widget.onAlbumSelected(album);
-                    },
-                  ),
-                ],
-                if ((_filter == _SearchPage.all ||
-                        _filter == _SearchPage.albums) &&
-                    _moreAlbums &&
-                    !_previewLibrary)
-                  SliverToBoxAdapter(
-                    child: TextButton(
-                      onPressed: _busy
-                          ? null
-                          : () => _load(_revision, page: _SearchPage.albums),
-                      child: const Text('More albums'),
-                    ),
-                  ),
-                if ((_filter == _SearchPage.all ||
-                        _filter == _SearchPage.songs) &&
-                    _songs.isNotEmpty) ...[
-                  SliverToBoxAdapter(child: _heading('Songs')),
-                  SliverList.builder(
-                    itemCount: _previewLibrary
-                        ? _songs.length.clamp(0, 5)
-                        : _songs.length,
-                    itemBuilder: (context, index) {
-                      final song = _songs[index];
-                      return ListTile(
-                        selected: playing.data?.id == song.id,
-                        leading: SizedBox(
-                          width: 48,
-                          height: 48,
-                          child: CoverArt(
-                            client: widget.client,
-                            id: song.coverArt,
+                  if ((_filter == _SearchPage.all ||
+                          _filter == _SearchPage.songs) &&
+                      _songs.isNotEmpty) ...[
+                    SliverToBoxAdapter(child: _heading('Songs')),
+                    SliverList.builder(
+                      itemCount: _previewLibrary
+                          ? _songs.length.clamp(0, 5)
+                          : _songs.length,
+                      itemBuilder: (context, index) {
+                        final song = _songs[index];
+                        return ListTile(
+                          selected: playing.data?.id == song.id,
+                          leading: SizedBox(
+                            width: 48,
+                            height: 48,
+                            child: CoverArt(
+                              client: widget.client,
+                              id: song.coverArt,
+                            ),
                           ),
-                        ),
-                        title: Text(
-                          song.title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: Text(
-                          '${song.artist} · ${song.album}',
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        trailing: widget.onSongSelected != null
-                            ? IconButton(
-                                tooltip: 'Add ${song.title} to playlist',
-                                onPressed: _adding.contains(song.id)
-                                    ? null
-                                    : () => _add(song),
-                                icon: const AppIcon(
-                                  Icons.add_circle_outline_rounded,
+                          title: Text(
+                            song.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            '${song.artist} · ${song.album}',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: widget.onSongSelected != null
+                              ? IconButton(
+                                  tooltip: 'Add ${song.title} to playlist',
+                                  onPressed: _adding.contains(song.id)
+                                      ? null
+                                      : () => _add(song),
+                                  icon: const AppIcon(
+                                    Icons.add_circle_outline_rounded,
+                                  ),
+                                )
+                              : widget.collections == null
+                              ? const AppIcon(Icons.play_arrow_rounded)
+                              : SongActions(
+                                  collections: widget.collections!,
+                                  mixStore: widget.playback.mixStore,
+                                  suggestions: _songs,
+                                  song: song,
                                 ),
-                              )
-                            : widget.collections == null
-                            ? const AppIcon(Icons.play_arrow_rounded)
-                            : SongActions(
-                                collections: widget.collections!,
-                                mixStore: widget.playback.mixStore,
-                                suggestions: _songs,
-                                song: song,
-                              ),
-                        onTap: () {
-                          FocusScope.of(context).unfocus();
-                          if (widget.onSongSelected != null) {
-                            _add(song);
-                            return;
-                          }
-                          // Snapshot the loaded results so later paging/searching
-                          // cannot mutate a queue while the native player loads.
-                          widget.playback.playAlbum(
-                            widget.client,
-                            List.of(_songs),
-                            index,
-                          );
-                        },
-                      );
-                    },
-                  ),
-                ],
-                if ((_filter == _SearchPage.all ||
-                        _filter == _SearchPage.songs) &&
-                    _moreSongs &&
-                    !_previewLibrary)
-                  SliverToBoxAdapter(
-                    child: TextButton(
-                      onPressed: _busy
-                          ? null
-                          : () => _load(_revision, page: _SearchPage.songs),
-                      child: const Text('More songs'),
+                          onTap: () {
+                            FocusScope.of(context).unfocus();
+                            if (widget.onSongSelected != null) {
+                              _add(song);
+                              return;
+                            }
+                            // Snapshot the loaded results so later paging/searching
+                            // cannot mutate a queue while the native player loads.
+                            widget.playback.playAlbum(
+                              widget.client,
+                              List.of(_songs),
+                              index,
+                            );
+                          },
+                        );
+                      },
                     ),
-                  ),
-                if (!_busy && _error != null)
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Column(
-                        children: [
-                          Text(_error!, textAlign: TextAlign.center),
-                          TextButton(
-                            onPressed: () =>
-                                _load(_revision, page: _failedPage),
-                            child: const Text('Retry search'),
-                          ),
-                        ],
+                  ],
+                  if ((_filter == _SearchPage.all ||
+                          _filter == _SearchPage.songs) &&
+                      _moreSongs &&
+                      !_previewLibrary)
+                    SliverToBoxAdapter(
+                      child: TextButton(
+                        onPressed: _busy
+                            ? null
+                            : () => _load(_revision, page: _SearchPage.songs),
+                        child: const Text('More songs'),
                       ),
                     ),
-                  ),
-                if (!_busy &&
-                    _error == null &&
-                    _query.isNotEmpty &&
-                    (_filter == _SearchPage.all
-                        ? _albums.isEmpty && _songs.isEmpty && _artists.isEmpty
-                        : switch (_filter) {
-                            _SearchPage.artists => _artists.isEmpty,
-                            _SearchPage.albums => _albums.isEmpty,
-                            _SearchPage.songs => _songs.isEmpty,
-                            _SearchPage.all => false,
-                          }))
-                  SliverToBoxAdapter(
-                    child: _message(
-                      _online ? 'No library matches.' : 'No matches. Try another album, song, or artist name.',
+                  if (!_busy && _error != null)
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          children: [
+                            Text(_error!, textAlign: TextAlign.center),
+                            TextButton(
+                              onPressed: () =>
+                                  _load(_revision, page: _failedPage),
+                              child: const Text('Retry search'),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
-                  ),
-                if (_previewLibrary &&
-                    (_albums.length > 4 ||
-                        _songs.length > 5 ||
-                        _artists.length > 3))
-                  SliverToBoxAdapter(
-                    child: TextButton(
-                      onPressed: () => setState(() => _expandedLibrary = true),
-                      child: const Text('Show all library matches'),
+                  if (!_busy &&
+                      _error == null &&
+                      _query.isNotEmpty &&
+                      (_filter == _SearchPage.all
+                          ? _albums.isEmpty &&
+                                _songs.isEmpty &&
+                                _artists.isEmpty
+                          : switch (_filter) {
+                              _SearchPage.artists => _artists.isEmpty,
+                              _SearchPage.albums => _albums.isEmpty,
+                              _SearchPage.songs => _songs.isEmpty,
+                              _SearchPage.all => false,
+                            }))
+                    SliverToBoxAdapter(
+                      child: _message(
+                        _online ? 'No library matches.' : 'No matches. Try another album, song, or artist name.',
+                      ),
                     ),
-                  ),
-                if (_online && _query.isNotEmpty)
-                  ExternalMusicPage(
-                    key: const ValueKey('online-search-results'),
-                    client: widget.client,
-                    playback: widget.playback,
-                    sources: widget.sources,
-                    searchQuery: _query,
-                    refreshRevision: _onlineRefresh,
-                    showTracks:
-                        _filter == _SearchPage.all ||
-                        _filter == _SearchPage.songs,
-                    showAlbums:
-                        _filter == _SearchPage.all ||
-                        _filter == _SearchPage.albums,
-                  ),
+                  if (_previewLibrary &&
+                      (_albums.length > 4 ||
+                          _songs.length > 5 ||
+                          _artists.length > 3))
+                    SliverToBoxAdapter(
+                      child: TextButton(
+                        onPressed: () =>
+                            setState(() => _expandedLibrary = true),
+                        child: const Text('Show all library matches'),
+                      ),
+                    ),
+                  if (_online && _query.isNotEmpty)
+                    ExternalMusicPage(
+                      key: const ValueKey('online-search-results'),
+                      client: widget.client,
+                      playback: widget.playback,
+                      sources: widget.sources,
+                      searchQuery: _query,
+                      refreshRevision: _onlineRefresh,
+                      showTracks:
+                          _filter == _SearchPage.all ||
+                          _filter == _SearchPage.songs,
+                      showAlbums:
+                          _filter == _SearchPage.all ||
+                          _filter == _SearchPage.albums,
+                    ),
+                ],
                 const SliverToBoxAdapter(child: DockSpacer()),
               ],
             ),

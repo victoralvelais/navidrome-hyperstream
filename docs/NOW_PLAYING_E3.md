@@ -6,27 +6,22 @@ player. `features/player/e3_now_playing_part.dart` owns the screen composition;
 handoff's demo controller and standalone app are not part of the application.
 `PlaybackService` remains the only audio/queue/settings owner.
 
-The portrait cover is square and full width, with the title and artist at its
-lower edge. Nothing floats over the art; a light top scrim keeps the status bar
-legible. A blurred mirrored continuation and slowly moving aurora fill the
-background. Wide layouts put the cover and controls side by side. Short windows
-and larger text scroll. The canvas uses dark contrast in both app themes;
-`AppIcon` retains the user's selected icon family, including Solar variants.
-No new font or package is required.
+The portrait cover fills the width and fades into a blurred continuation of the
+artwork behind the controls. The title, artist and library favorite sit near
+the lower edge of the sharp cover. A plain caption below the artist identifies
+the source and any known format and bitrate. Wide layouts place the artwork
+beside the controls on the same background. Short windows and large text can
+scroll.
 
-The lower control area is one compact group: a utility row with Close (collapse),
-the actual audio provider with known quality, and Queue (48 pt targets); the seek
-bar; shuffle, previous/restart, play/pause, next and repeat; and the glass bar
-with app-only volume, native output selection and More. Spare height is split
-above and below this group rather than between rows. A non-default playback rate
-appears as a badge on More.
+The seek bar, playback controls and app volume sit above a row containing Close,
+audio output, Queue and More. More shows a badge when the playback rate differs
+from 1×.
 
-More is a content-sized sheet (at most 85% of the screen, scrolling beyond
-that). It holds compact per-song tempo (presets, ±0.01 and slider) and Keep
-pitch, sleep timer, remote save progress and delivery receipts, a Share group,
-camera, library song actions and playback diagnostics. External tracks retain
-their current source/save behavior; this design does not invent a separate
-external-favorites store. Library favorites remain on the cover.
+More opens a single scrollable sheet. Tempo and pitch, Sleep timer and Rating
+each have a detail view with a back button. Song actions appear directly in the
+list, including Song Transitions next to Instant Mix for library tracks. The
+sheet also provides remote save and its status, sharing, camera and playback
+details.
 
 Share audio file is the primary share action. On iOS it hands the system share
 sheet a genuine file: library songs use Navidrome's `download` endpoint (the

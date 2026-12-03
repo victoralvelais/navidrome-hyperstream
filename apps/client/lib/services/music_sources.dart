@@ -9,6 +9,7 @@ import 'account_store.dart';
 import 'music_provider.dart';
 import 'mornye_sources.dart';
 import 'mornye_provider.dart';
+import 'music_link.dart';
 import 'source_stream_proxy.dart';
 
 class OnlineSource {
@@ -179,6 +180,9 @@ class MusicSources extends ChangeNotifier {
     }
   }
 
+  /// The source ID that owns [link] on this device.
+  String linkSource(MusicLink link) => link.builtIn ? sourceId : link.sourceId;
+
   MusicProvider provider([SourceReference? track]) =>
       providerById(track?.sourceId);
 
@@ -195,7 +199,12 @@ class MusicSources extends ChangeNotifier {
           'Enable this provider in Home > Music sources.',
         );
       }
-      return MornyeProvider(extensions!, externalId, _proxy!);
+      return MornyeProvider(
+        extensions!,
+        externalId,
+        _proxy!,
+        linkClient: httpClient,
+      );
     }
     if (!enabled || (requested != null && requested != sourceId)) {
       throw const SourceException(
@@ -229,6 +238,17 @@ class MusicSources extends ChangeNotifier {
   Future<void> resetPlayback() async {
     extensions?.issue.value = null;
     if (_playbackInitialized) await _proxy!.restart();
+  }
+
+  /// Resolves one online recording before a caller replaces the queue. The
+  /// result stays in the playback cache; other sources are not checked here.
+  Future<void> preflightPlayback(
+    SourceReference track,
+    Future<void> abort,
+  ) async {
+    if (!track.sourceId.startsWith('mornye:') || extensions == null) return;
+    await restore();
+    await _proxy!.preflight(track, abort);
   }
 
   SourceException? playbackFailure(SourceReference track) =>

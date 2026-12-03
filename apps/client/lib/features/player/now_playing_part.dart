@@ -1,8 +1,11 @@
 part of 'player_controls.dart';
 
 class _SleepStatus extends StatelessWidget {
-  const _SleepStatus({required this.playback});
+  const _SleepStatus({required this.playback, this.inline = false});
   final PlaybackService playback;
+
+  /// As a list-tile subtitle: no extra spacing above.
+  final bool inline;
   @override
   Widget build(
     BuildContext context,
@@ -14,7 +17,7 @@ class _SleepStatus extends StatelessWidget {
           ? 'Sleep at the end of this track'
           : 'Sleep at ${MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(timer.deadline!), alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context))}';
       return Padding(
-        padding: const EdgeInsets.only(top: 12),
+        padding: EdgeInsets.only(top: inline ? 0 : 12),
         child: Text(label, style: Theme.of(context).textTheme.bodySmall),
       );
     },

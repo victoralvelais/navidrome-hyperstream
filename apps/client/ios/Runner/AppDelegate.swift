@@ -22,7 +22,7 @@ import AVKit
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     guard let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "HyperstreamAppearance") else { return }
-    registrar.register(HyperstreamRouteFactory(), withId: "dev.hyperstream/audio_route_picker")
+    registrar.register(HyperstreamRouteFactory(messenger: registrar.messenger()), withId: "dev.hyperstream/audio_route_picker")
     registrar.register(HyperstreamBroadcastFactory(), withId: "dev.hyperstream/broadcast_picker")
     let audioPlugin = engineBridge.pluginRegistry.valuePublished(byPlugin: "JustAudioPlugin") as? JustAudioPlugin
     cameraBridge = CameraBridge(messenger: registrar.messenger(), textures: registrar.textures()) { [weak audioPlugin] in
@@ -169,18 +169,45 @@ import AVKit
 }
 
 private class HyperstreamRouteFactory: NSObject, FlutterPlatformViewFactory {
+  private let messenger: FlutterBinaryMessenger
+  init(messenger: FlutterBinaryMessenger) {
+    self.messenger = messenger
+    super.init()
+  }
   func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol { FlutterStandardMessageCodec.sharedInstance() }
   func create(withFrame frame: CGRect, viewIdentifier viewId: Int64, arguments args: Any?) -> FlutterPlatformView {
-    HyperstreamRouteView(frame: frame, arguments: args)
+    HyperstreamRouteView(frame: frame, viewId: viewId, arguments: args, messenger: messenger)
   }
 }
 
 private class HyperstreamRouteView: NSObject, FlutterPlatformView {
   private let picker: AVRoutePickerView
-  init(frame: CGRect, arguments: Any?) {
+  private let channel: FlutterMethodChannel
+  init(frame: CGRect, viewId: Int64, arguments: Any?, messenger: FlutterBinaryMessenger) {
     picker = AVRoutePickerView(frame: frame)
+    channel = FlutterMethodChannel(name: "dev.hyperstream/audio_route_picker/\(viewId)", binaryMessenger: messenger)
     super.init()
-    let params = arguments as? [String: Any]
+    picker.backgroundColor = .clear
+    picker.isOpaque = false
+    picker.prioritizesVideoDevices = false
+    picker.accessibilityLabel = "Choose audio output"
+    apply(arguments as? [String: Any])
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "update" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      guard let self, let params = call.arguments as? [String: Any] else {
+        result(FlutterError(code: "invalid_appearance", message: "The output picker is unavailable.", details: nil))
+        return
+      }
+      self.apply(params)
+      result(nil)
+    }
+  }
+  deinit { channel.setMethodCallHandler(nil) }
+  func view() -> UIView { picker }
+  private func apply(_ params: [String: Any]?) {
     let dark = params?["dark"] as? Bool ?? false
     func color(_ key: String, fallback: UIColor) -> UIColor {
       guard let value = params?[key] as? NSNumber else { return fallback }
@@ -190,13 +217,8 @@ private class HyperstreamRouteView: NSObject, FlutterPlatformView {
                      blue: CGFloat(argb & 255) / 255,
                      alpha: CGFloat((argb >> 24) & 255) / 255)
     }
-    picker.backgroundColor = .clear
-    picker.isOpaque = false
     picker.overrideUserInterfaceStyle = dark ? .dark : .light
     picker.tintColor = color("tint", fallback: dark ? .white : .black)
     picker.activeTintColor = color("activeTint", fallback: .systemPurple)
-    picker.prioritizesVideoDevices = false
-    picker.accessibilityLabel = "Choose audio output"
   }
-  func view() -> UIView { picker }
 }

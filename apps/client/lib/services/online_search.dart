@@ -3,8 +3,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../models/library.dart';
-import 'mornye_provider.dart';
 import 'mornye_sources.dart';
+import 'music_link.dart';
 import 'music_provider.dart';
 import 'music_sources.dart';
 
@@ -48,17 +48,21 @@ class OnlineSearch extends ChangeNotifier {
           (e) => sources.searchSource == null || e.id == sources.searchSource,
         )
         .toList();
-    final link = Uri.tryParse(query);
-    if (link != null && link.hasScheme) {
-      targets = targets
-          .where(
-            (e) =>
-                e.id.startsWith('mornye:') &&
-                MornyeProvider.acceptsLink(e.id.substring(7), link),
-          )
-          .toList();
+    final link = PastedLink.parse(query);
+    if (link != null) {
+      // A link belongs to one service. It goes only to that source, even when
+      // another source is selected; the saved choice is left unchanged.
+      targets = link is MusicLink
+          ? sources.onlineSources
+                .where((e) => e.id == sources.linkSource(link))
+                .toList()
+          : [];
       if (targets.isEmpty) {
-        error = 'Enable the matching music source and choose All sources for this link.';
+        error = switch (link) {
+          UnsupportedLink(:final message) => message,
+          MusicLink(:final providerName) =>
+            'Enable $providerName in Music sources to open this link.',
+        };
       }
     }
     if (query.trim().isEmpty) return;

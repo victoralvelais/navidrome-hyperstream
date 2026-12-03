@@ -33,15 +33,7 @@
    sections; artists currently come from the library. Combined All results show
    a library preview with Show all library matches for expansion and pagination.
    Search songs/albums/playlists or paste a public music link.
-   In All sources mode, pasted links go only to the matching enabled source;
-   unrelated sources are not queried. Spotify, Tidal and Qobuz links require their matching source. YouTube Music
-   accepts regular youtube.com/watch and youtu.be links, Shorts/live/embed video
-   links, public playlist links and Music browse/album links. A video link with
-   both `v` and `list` opens that video; a playlist link opens the collection.
-   SoundCloud supports public upload and `/creator/sets/name` album/playlist
-   links, including mobile and `on.soundcloud.com` short links. Tracking query
-   parameters are discarded. Profiles and private playlists are unsupported.
-   Other providers' shortened share links remain unsupported.
+   Pasted links: see "Paste a music link" below.
 4. Open the collection and play it through the shared queue. Playlist order and
    repeat entries are retained. Each song has its own download control; the
    collection download imports one copy of each distinct recording.
@@ -347,3 +339,45 @@ publication reported as uncertain.
 Native license texts ship in Open-source licenses. Windows also includes the
 audio bundle's `licenses` directory beside the executable. The native bundle
 versions and source references appear in those notices.
+
+## Paste a music link
+
+Entry points: the normal Search field (`LibrarySearch`, whether Online is on or
+off) and the Online Music page (`ExternalMusicPage` without a collection). Both
+render `MusicLinkResult`; parsing lives in `services/music_link.dart`.
+
+- A recognized link opens through its owning source only, even when Online is
+  off or another source is selected. Online and the saved source choice are not
+  changed, so the next text query behaves as before.
+- Links are never sent to Navidrome or unrelated sources as search text. Any
+  URL is handled as a link; scheme-less text counts only for the hosts below.
+- Playlist add-song pickers stay library-only and say links can't be added.
+- A song shows its identity and Play. An album or playlist shows identity,
+  songs in provider order (repeats kept, unavailable songs marked) and Play,
+  which queues every playable entry and starts at the first playable one.
+  Tapping a row starts there.
+- Pasting, editing or loading never changes playback. Play first resolves the
+  chosen song through the normal playback cache (for Spotify, including the
+  audio-source match); only then is the queue replaced. A failure, an edit or
+  a new link while starting leaves the current queue playing.
+- Short links are expanded with redirects that must stay on the same
+  service's hosts (max 4 hops, 10 s). Anything else (HTML/app handoff, other
+  hosts) asks for the full link.
+
+| Service | Recognized links | Notes |
+| --- | --- | --- |
+| Spotify | `open.spotify.com` / `play.spotify.com` `track`, `album`, `playlist` (with `intl-xx`, `embed`, `?si=`); `spotify:track:…` URIs; `spotify.link`, `spotify.app.link` short links | Needs an audio source for playback. Short links depend on Spotify answering with an HTTP redirect (not verified live). Artists, shows and episodes are unsupported. |
+| Qobuz | `open.qobuz.com` / `play.qobuz.com` `track`, `album`, `playlist`; `www.qobuz.com/{locale}/album/{slug}/{id}` and `/playlists/{slug}/{id}` | May require verification. |
+| Tidal | `tidal.com`, `listen.tidal.com`, `desktop.tidal.com` `[/browse]/track|album|playlist/{id}[/u]`; `embed.tidal.com/tracks/{id}` | Videos, mixes and artists are unsupported. May require verification. |
+| SoundCloud | `soundcloud.com`, `www.`, `m.` `/{user}/{track}` and `/{user}/sets/{name}`; `on.soundcloud.com/{code}` short links | Tracking and private-link tokens are dropped; private uploads, profiles and likes are unsupported. Short links must redirect to a public link. |
+| Monochrome (built-in, optional) | `monochrome.st` (current official frontend) and `monochrome.tf`, with or without `www.`: `/album/{id}`, `/album/tracks|mono|monochrome/{id}`; `tracks.monochrome.st/releases/{id}` | Albums only. A pasted album keeps the API's track order and repeated entries; normal Monochrome browsing still sorts by disc/track and rejects repeated IDs. They are fetched with `GET /releases/{id}` from the configured endpoint, never the pasted host. Song links get clear feedback: the [tracks API](https://github.com/monochrome-music/monochrome/blob/e677a8fd65ea53aeb7db51911120b7b3529ce058/js/tracks-api.js) has no song lookup (`/track/{id}` is stream-only). Playlist and user-playlist links get feedback too, because there is no playlist endpoint. So do `/album/t/…` and `/album/apple/…` links, which come from other catalogs. An unprefixed `/album/{id}` is tried against the tracks catalog, and if the lookup fails the album shows as unavailable. Self-hosted Monochrome hosts are not recognized. |
+| YouTube / YouTube Music | `watch?v=`, `youtu.be/`, `shorts/`, `live/`, `embed/`, `playlist?list=`, `music.youtube.com/browse/{album}` | A link with both `v` and `list` opens the video. |
+
+Feedback: unsupported sites, unsupported link kinds, non-HTTPS or credentialed
+links, disabled sources (with a Music sources action), Spotify without an audio
+source, private/empty collections, timeouts and provider failures each show a
+short message; Retry is offered where it can help.
+
+Limits: only the starting song is checked before the queue changes; later songs
+fail individually as in other queues. Collections load whole (no paging).
+

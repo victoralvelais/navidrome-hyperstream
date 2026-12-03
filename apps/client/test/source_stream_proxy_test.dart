@@ -33,6 +33,37 @@ void main() {
   });
   tearDown(() => sources.dispose());
   test(
+    'cancelling preflight abandons the caller and reuses the resolution',
+    () async {
+      final abort = Completer<void>();
+      final started = Completer<void>();
+      final prepared = Completer<SourceStreamMedia>();
+      var resolves = 0;
+      final proxy = SourceStreamProxy(
+        sources,
+        resolve: (_) {
+          resolves++;
+          started.complete();
+          return prepared.future;
+        },
+      );
+      addTearDown(proxy.close);
+      final first = proxy.preflight(track, abort.future);
+      final cancelled = expectLater(first, throwsA(isA<SourceException>()));
+      await started.future;
+      abort.complete();
+      await cancelled;
+
+      final second = proxy.preflight(track, Completer<void>().future);
+      prepared.complete(
+        SourceStreamMedia(uri: Uri.https('audio.example', '/test')),
+      );
+      await second;
+      expect(resolves, 1);
+    },
+  );
+
+  test(
     'a late failed range cannot replace the same recording’s ready state',
     () async {
       final firstStarted = Completer<void>();

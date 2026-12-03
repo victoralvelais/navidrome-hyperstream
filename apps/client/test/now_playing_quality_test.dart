@@ -101,12 +101,21 @@ void main() {
     );
     expect(emblem.style?.color, const Color(0xFF79B4FF));
     expect(find.text('Qobuz · M4A · AAC · ≈132 kbps'), findsOneWidget);
+    final caption = find.byKey(const ValueKey('now-playing-audio-details'));
+    expect(caption.hitTestable(), findsNothing);
+    final semantics = tester.widget<Semantics>(caption);
+    expect(semantics.properties.button, isNot(true));
+    expect(semantics.properties.onTap, isNull);
+    expect(
+      semantics.properties.label,
+      contains('including container overhead'),
+    );
     expect(
       find.byTooltip(
         'Qobuz · M4A · AAC · ≈132 kbps\n'
         'Approximate file bitrate, including container overhead.',
       ),
-      findsOneWidget,
+      findsNothing,
     );
     expect(tester.takeException(), isNull);
 

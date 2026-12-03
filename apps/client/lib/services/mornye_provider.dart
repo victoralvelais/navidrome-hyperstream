@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import '../models/library.dart';
 import '../models/source_reference.dart';
 import 'mornye_sources.dart';
+import 'music_link.dart';
 import 'music_provider.dart';
 import 'source_stream_proxy.dart';
 import 'remote_transfer_background.dart';
@@ -13,8 +14,11 @@ import 'source_audio_preparation.dart';
 import 'playback_diagnostics.dart';
 
 class MornyeProvider implements MusicProvider {
-  MornyeProvider(this.sources, this.extensionId, this.proxy);
+  MornyeProvider(this.sources, this.extensionId, this.proxy, {this.linkClient});
   final MornyeSources sources;
+
+  /// Transport for expanding provider-owned short links only.
+  final http.Client Function()? linkClient;
   final String extensionId;
   final SourceStreamProxy proxy;
   @override
@@ -35,91 +39,109 @@ class MornyeProvider implements MusicProvider {
 
   @override
   Future<SourceSearch> search(String query, {Future<void>? abort}) async {
-    final link = Uri.tryParse(query);
-    if (link != null && link.hasScheme) {
-      if (!acceptsLink(extensionId, link)) {
-        throw const SourceException(
-          'Choose the matching source for this music link. Public song, album and playlist links are supported.',
-        );
-      }
-      final kindIndex = link.pathSegments.indexWhere(
-        (p) => ['playlist', 'album', 'track'].contains(p),
-      );
-      var kind = kindIndex >= 0 && kindIndex + 1 < link.pathSegments.length
-          ? link.pathSegments[kindIndex]
-          : null;
-      var collectionId = kind == null ? null : link.pathSegments[kindIndex + 1];
-      if (extensionId == 'ytmusic-spotiflac') {
-        final target = youtubeTarget(link);
-        kind = target.$1;
-        collectionId = target.$2;
-      }
-      // SoundCloud uses creator/slugs, including slugs named "track" or
-      // "album". Resolve them through its own URL handler, never as numeric IDs.
-      if (extensionId == 'soundcloud') {
-        kind = null;
-        collectionId = null;
-        query = soundcloudLink(link).toString();
-      }
-      final response = kind == null
-          ? await _call('handleUrl', [query], abort: abort)
-          : await _call(
-              switch (kind) {
-                'playlist' => 'getPlaylist',
-                'album' => 'getAlbum',
-                _ => 'getTrack',
-              },
-              [collectionId],
-              abort: abort,
-            );
-      final result = kind == 'track' ? {'track': response} : response;
-      if (result is! Map) {
-        throw const SourceException('This link did not return music.');
-      }
-      final tracks = result['tracks'] ?? result['track_list'];
-      if (tracks is List) {
-        final collection = result['album'] is Map
-            ? result['album'] as Map
-            : result;
-        return SourceSearch(
-          tracks: const [],
-          albums: [
-            SourceAlbum(
-              id: collectionId == null
-                  ? 'link:$query'
-                  : '${kind == 'playlist' ? 'playlist:' : ''}$collectionId',
-              sourceId: id,
-              title: _string(collection['name'], 'Shared playlist'),
-              artist: _string(
-                collection['artists'],
-                kind == 'playlist' || result['type'] == 'playlist'
-                    ? 'Playlist'
-                    : name,
-              ),
-              artwork: publicArtwork(
-                collection['cover_url'] ?? result['cover_url'],
-              ),
-              trackCount: _count(collection['total_tracks']) ?? tracks.length,
-            ),
-          ],
-        );
-      }
-      final track = result['track'];
-      if (track is Map) {
-        return SourceSearch(
-          tracks: [parseTrack(extensionId, track)],
-          albums: const [],
-        );
-      }
-      throw const SourceException(
-        'This link has no playable songs. Try a public song, album or playlist link.',
-      );
+    final pasted = PastedLink.parse(query);
+    if (pasted != null) {
+      final (_, collection, track) = await _resolveLink(pasted, abort: abort);
+      return SourceSearch(tracks: [?track], albums: [?collection]);
     }
     final response = await _call('customSearch', [
       query,
       {'limit': 30, 'type': 'all'},
     ], abort: abort);
     return parseSearch(extensionId, response);
+  }
+
+  /// Opens a pasted link with one provider request. A collection's songs come
+  /// from that same response, with the same validation and metadata as
+  /// [album]; provider order and repeats are kept.
+  Future<OpenedLink> openLink(PastedLink pasted, {Future<void>? abort}) async {
+    final (result, collection, track) = await _resolveLink(
+      pasted,
+      abort: abort,
+    );
+    return (
+      track: track,
+      collection: collection,
+      tracks: collection == null
+          ? const <Track>[]
+          : _collectionTracks(collection, result),
+    );
+  }
+
+  Future<(Map, SourceAlbum?, Track?)> _resolveLink(
+    PastedLink pasted, {
+    Future<void>? abort,
+  }) async {
+    if (pasted is UnsupportedLink) {
+      throw SourceException(pasted.message, retryable: false);
+    }
+    var link = pasted as MusicLink;
+    if (link.providerId != extensionId) {
+      throw const SourceException(
+        'Choose the matching source for this music link. Public song, album and playlist links are supported.',
+        retryable: false,
+      );
+    }
+    if (link.shortLink) {
+      final client = linkClient?.call();
+      try {
+        link = await link.expand(client: client, abort: abort);
+      } finally {
+        client?.close();
+      }
+    }
+    final query = link.uri.toString();
+    // SoundCloud uses creator/slugs, including slugs named "track" or
+    // "album". Resolve them through its own URL handler, never as IDs.
+    final kind = link.resolvedByProvider ? null : link.kind?.name;
+    final collectionId = link.resolvedByProvider ? null : link.id;
+    final response = kind == null
+        ? await _call('handleUrl', [query], abort: abort)
+        : await _call(
+            switch (kind) {
+              'playlist' => 'getPlaylist',
+              'album' => 'getAlbum',
+              _ => 'getTrack',
+            },
+            [collectionId],
+            abort: abort,
+          );
+    final result = kind == 'track' ? {'track': response} : response;
+    if (result is! Map) {
+      throw const SourceException('This link did not return music.');
+    }
+    final tracks = result['tracks'] ?? result['track_list'];
+    if (tracks is List) {
+      final collection = result['album'] is Map
+          ? result['album'] as Map
+          : result;
+      return (
+        result,
+        SourceAlbum(
+          id: collectionId == null
+              ? 'link:$query'
+              : '${kind == 'playlist' ? 'playlist:' : ''}$collectionId',
+          sourceId: id,
+          title: _string(collection['name'], 'Shared playlist'),
+          artist: _string(
+            collection['artists'],
+            kind == 'playlist' || result['type'] == 'playlist'
+                ? 'Playlist'
+                : name,
+          ),
+          artwork: publicArtwork(
+            collection['cover_url'] ?? result['cover_url'],
+          ),
+          trackCount: _count(collection['total_tracks']) ?? tracks.length,
+        ),
+        null,
+      );
+    }
+    final track = result['track'];
+    if (track is Map) return (result, null, parseTrack(extensionId, track));
+    throw const SourceException(
+      'This link has no playable songs. Try a public song, album or playlist link.',
+    );
   }
 
   static bool acceptsLink(String id, Uri uri) {
@@ -238,6 +260,12 @@ class MornyeProvider implements MusicProvider {
     if (result is! Map) {
       throw const SourceException('This collection could not load.');
     }
+    return _collectionTracks(album, result);
+  }
+
+  List<Track> _collectionTracks(SourceAlbum album, Map result) {
+    final fromLink = album.id.startsWith('link:');
+    final playlist = album.id.startsWith('playlist:');
     final raw = result['tracks'] ?? result['track_list'];
     if (raw is! List) {
       throw const SourceException('This collection did not return its songs.');

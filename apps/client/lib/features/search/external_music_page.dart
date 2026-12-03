@@ -7,6 +7,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../models/library.dart';
+import '../../services/music_link.dart';
 import '../../services/music_provider.dart';
 import '../../services/music_sources.dart';
 import '../../services/online_search.dart';
@@ -20,6 +21,7 @@ import '../library/cover_art.dart';
 import '../playlists/playlist_mix_editor.dart';
 import '../player/player_controls.dart';
 import '../settings/music_source_settings.dart';
+import 'music_link_result.dart';
 import 'source_import_action.dart';
 
 class ExternalMusicPage extends StatefulWidget {
@@ -61,6 +63,11 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
   String? error;
   List<Track> tracks = [];
   List<SourceAlbum> albums = [];
+
+  /// Links open through their owning source, whichever source is selected.
+  PastedLink? get _link =>
+      widget.album == null ? PastedLink.parse(query.text) : null;
+  int _linkRefresh = 0;
 
   @override
   void initState() {
@@ -125,6 +132,16 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
       });
       return;
     }
+    if (_link != null) {
+      setState(() {
+        tracks = [];
+        albums = [];
+        busy = false;
+        error = null;
+        ++_linkRefresh;
+      });
+      return;
+    }
     setState(() {
       busy = true;
       error = null;
@@ -180,8 +197,10 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
       tracks = [];
       albums = [];
       error = null;
-      busy = query.text.trim().isNotEmpty;
+      busy = query.text.trim().isNotEmpty && _link == null;
     });
+    // A link result coalesces its own edits.
+    if (_link != null) return;
     debounce = Timer(const Duration(milliseconds: 350), _load);
   }
 
@@ -296,7 +315,16 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
       );
 
   List<Widget> _results() => [
-    if (!sources.hasProviders) ...[
+    if (_link case final link? when sources.hasProviders)
+      MusicLinkResult(
+        key: ValueKey('music-link:${query.text.trim()}'),
+        link: link,
+        client: widget.client,
+        playback: widget.playback,
+        sources: sources,
+        refreshRevision: _linkRefresh,
+      )
+    else if (!sources.hasProviders) ...[
       const Padding(
         padding: EdgeInsets.all(24),
         child: Text(
@@ -450,6 +478,7 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
         ),
     ],
     if (!busy &&
+        _link == null &&
         error == null &&
         (search?.issues.isEmpty ?? true) &&
         sources.hasProviders &&
@@ -511,7 +540,7 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
                         autocorrect: false,
                         textInputAction: TextInputAction.search,
                         decoration: InputDecoration(
-                          hintText: 'Search or paste a playlist link',
+                          hintText: 'Search or paste a music link',
                           prefixIcon: SearchFieldIcon(_searchFocus),
                           filled: false,
                           border: InputBorder.none,

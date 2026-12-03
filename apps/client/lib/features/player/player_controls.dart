@@ -497,8 +497,13 @@ class _SeekBarState extends State<_SeekBar> {
 }
 
 class _AudioDetails extends StatelessWidget {
-  const _AudioDetails({required this.item});
+  const _AudioDetails({required this.item, this.plain = false});
   final MediaItem? item;
+
+  /// E3 Now Playing: quiet, left-aligned caption text beside the title with
+  /// no tooltip, gesture or button semantics. One static readout for
+  /// assistive technology, including the approximate-bitrate explanation.
+  final bool plain;
 
   @override
   Widget build(BuildContext context) {
@@ -511,9 +516,40 @@ class _AudioDetails extends StatelessWidget {
     final label = id == 'navidrome'
         ? ['Navidrome', if (details.isNotEmpty) details].join(' · ')
         : details;
+    const approximateNote =
+        'Approximate file bitrate, including container overhead.';
+    final approximate = label.contains('≈');
+    if (plain) {
+      if (label.isEmpty) return const SizedBox.shrink();
+      return IgnorePointer(
+        child: Semantics(
+          key: const ValueKey('now-playing-audio-details'),
+          container: true,
+          label: approximate ? '$label. $approximateNote' : label,
+          excludeSemantics: true,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              MusicSourceIcon(
+                sourceId: id,
+                name: musicSourceName(id),
+                size: 13,
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
     return Tooltip(
-      message:
-          '$label${label.contains('≈') ? '\nApproximate file bitrate, including container overhead.' : ''}',
+      message: approximate ? '$label\n$approximateNote' : label,
       child: Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
