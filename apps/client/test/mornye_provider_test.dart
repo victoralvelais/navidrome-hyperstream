@@ -198,9 +198,14 @@ void main() {
         linkClient: () => MockClient((request) async {
           expect(request.url.toString(), 'https://on.soundcloud.com/example');
           expect(request.followRedirects, false);
-          return http.Response('', 302, headers: {
-            'location': 'https://soundcloud.com/artist/redirected?si=tracking',
-          });
+          return http.Response(
+            '',
+            302,
+            headers: {
+              'location':
+                  'https://soundcloud.com/artist/redirected?si=tracking',
+            },
+          );
         }),
       );
       for (final link in [
