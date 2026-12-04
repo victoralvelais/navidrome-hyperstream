@@ -1,5 +1,5 @@
 [package]
-name = "hyperstream-mornye-host"
+name = "hyperstream-external-host"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99.0"
@@ -7,7 +7,7 @@ license = "Apache-2.0"
 publish = false
 
 [lib]
-name = "hyperstream_mornye"
+name = "hyperstream_external"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

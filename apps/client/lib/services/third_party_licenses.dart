@@ -26,8 +26,8 @@ void registerNativeLicenses() {
         'Mornye music extensions (including SoundCloud)',
         'QuickJS and native extension dependencies',
       ],
-      '${await rootBundle.loadString('assets/licenses/MORNYE-EXTENSIONS-NOTICE.txt')}\n\n'
-      '${await rootBundle.loadString('assets/licenses/MORNYE-NOTICES.txt')}',
+      '${await rootBundle.loadString('assets/licenses/EXTERNAL-EXTENSIONS-NOTICE.txt')}\n\n'
+      '${await rootBundle.loadString('assets/licenses/EXTERNAL-NOTICES.txt')}',
     );
     yield LicenseEntryWithLineBreaks([
       'FFmpegKit audio',

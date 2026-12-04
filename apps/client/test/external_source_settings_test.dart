@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:hyperstream_client/features/settings/mornye_source_settings.dart';
-import 'package:hyperstream_client/services/mornye_sources.dart';
+import 'package:hyperstream_client/features/settings/external_source_settings.dart';
+import 'package:hyperstream_client/services/external_sources.dart';
 
 void main() {
   testWidgets(

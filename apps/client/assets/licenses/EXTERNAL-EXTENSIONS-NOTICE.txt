@@ -12,11 +12,11 @@ Corresponding source packages (including LICENSE, COPYING and NOTICE):
 https://github.com/mornyeapp/Mornye-Extension/tree/e9d2499688f77d8cbc224c1c1a1fe2ccfdb94555/extensions
 
 Pinned archive URLs and checksums:
-apps/client/packages/mornye_host/assets/catalog.json
+apps/client/packages/external_host/assets/catalog.json
 
 Hyperstream's open-source loading adapter adds streaming entry points and
 collection/availability handling without modifying installed source archives:
-https://github.com/victoralvelais/navidrome-hyperstream/tree/main/apps/client/packages/mornye_host
+https://github.com/victoralvelais/navidrome-hyperstream/tree/main/apps/client/packages/external_host
 
 The full LGPL v3 and GPL v3 texts accompany this notice in the app's
 Mornye extension runtime license entry and in each installed archive.

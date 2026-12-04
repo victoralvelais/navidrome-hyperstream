@@ -5,7 +5,7 @@ import 'package:http/http.dart' as http;
 
 import '../models/library.dart';
 import '../models/source_reference.dart';
-import 'mornye_sources.dart';
+import 'external_sources.dart';
 import 'music_link.dart';
 import 'music_provider.dart';
 import 'source_stream_proxy.dart';
@@ -486,7 +486,11 @@ class PreparedSourceAudio {
 }
 
 class MornyeAcquisition {
-  MornyeAcquisition(this.sources);
+  MornyeAcquisition(
+    this.sources, {
+    this.playbackBudget = const Duration(seconds: 60),
+  });
+  final Duration playbackBudget;
   final MornyeSources sources;
 
   Future<(String, String)> match(
@@ -509,21 +513,35 @@ class MornyeAcquisition {
     if (audio == null || !sources.has(audio)) {
       throw const SourceException('Choose an audio source in Music sources.');
     }
+    final original = await _original(track, abort);
+    return (audio, await _matchAudio(track, original, audio, abort));
+  }
+
+  Future<Map> _original(SourceReference track, Future<void> abort) async {
     final original = await sources.execute({
       'op': 'call',
-      'id': catalog,
+      'id': 'spotify-web',
       'method': 'getTrack',
       'args': [track.trackId],
     }, abort: abort);
     if (original is! Map) {
       throw const SourceException('The source could not identify this song.');
     }
+    return original;
+  }
+
+  Future<String> _matchAudio(
+    SourceReference track,
+    Map original,
+    String audio,
+    Future<void> abort,
+  ) async {
     final result = await sources.execute({
       'op': 'call',
       'id': audio,
       'method': 'checkAvailability',
       'args': [
-        original['isrc'] ?? '',
+        original['isrc'] ?? track.isrc ?? '',
         original['name'] ?? '',
         original['artists'] ?? '',
         {
@@ -535,7 +553,8 @@ class MornyeAcquisition {
     }, abort: abort);
     if (result is! Map ||
         result['available'] != true ||
-        result['track_id'] == null) {
+        result['track_id'] == null ||
+        result['track_id'].toString().trim().isEmpty) {
       throw const SourceException(
         'No matching recording was found on your audio source. Try another source.',
       );
@@ -550,14 +569,24 @@ class MornyeAcquisition {
         result['track_id'].toString(),
       ),
     );
-    return (audio, result['track_id'].toString());
+    return result['track_id'].toString();
   }
 
   Future<Map<String, dynamic>> resolve(
     SourceReference track,
     Future<void> abort,
   ) async {
-    final (id, trackId) = await match(track, abort);
+    return playback(track, abort).next((result, _, _) async => result);
+  }
+
+  MornyePlaybackSession playback(SourceReference track, Future<void> abort) =>
+      MornyePlaybackSession._(this, track, abort);
+
+  Future<Map<String, dynamic>> _resolveMatched(
+    String id,
+    String trackId,
+    Future<void> abort,
+  ) async {
     final result = await sources.execute({
       'op': 'call',
       'id': id,
@@ -584,13 +613,25 @@ class MornyeAcquisition {
     Future<void> abort, {
     bool forPlayback = false,
   }) async {
+    if (forPlayback) {
+      return playback(track, abort).next((_, prepare, _) => prepare());
+    }
+    final (id, trackId) = await match(track, abort);
+    return _downloadMatched(id, trackId, abort, forPlayback: false);
+  }
+
+  Future<PreparedSourceAudio> _downloadMatched(
+    String id,
+    String trackId,
+    Future<void> abort, {
+    required bool forPlayback,
+  }) async {
     final directory = await Directory('${sources.root!.path}/downloads')
         .createTemp('audio-');
     var cancelled = false;
     unawaited(abort.then((_) => cancelled = true));
     try {
       await RemoteTransferBackground().prepareDirectory(directory);
-      final (id, trackId) = await match(track, abort);
       if (cancelled) throw const SourceException('Import cancelled.');
       final result = await sources.execute({
         'op': 'download',
@@ -627,11 +668,267 @@ class MornyeAcquisition {
       final playable = forPlayback
           ? await SourceAudioPreparation.prepare(file, abort)
           : file;
-      if (cancelled) throw const SourceException('Playback cancelled.');
+      if (cancelled) {
+        throw const SourceException('Playback cancelled.', retryable: false);
+      }
       return PreparedSourceAudio(playable, directory, sourceId: 'mornye:$id');
     } on Object {
       if (await directory.exists()) await directory.delete(recursive: true);
       rethrow;
     }
+  }
+}
+
+typedef UseMornyePlayback<T> = Future<T> Function(
+  Map<String, dynamic> result,
+  Future<PreparedSourceAudio> Function() prepare,
+  Future<void> candidateAbort,
+);
+
+/// A Spotify playback attempt keeps its catalog metadata and consumes each
+/// enabled audio extension once, including when a resolved stream later fails.
+class MornyePlaybackSession {
+  MornyePlaybackSession._(this._acquisition, this._track, Future<void> abort) {
+    // The proxy's shutdown future may outlive many evicted recordings.
+    final session = WeakReference(this);
+    unawaited(abort.then((_) => session.target?._cancel()));
+  }
+
+  final MornyeAcquisition _acquisition;
+  final SourceReference _track;
+  static const _cancelledError = SourceException(
+    'Playback cancelled.',
+    retryable: false,
+  );
+  bool _cancelled = false;
+  final _active = <_PlaybackOperation>{};
+  (String, String)? _winner;
+  List<String>? _providers;
+  final _tried = <String>[];
+  Map? _metadata;
+  final _elapsed = Stopwatch();
+  late Duration _budget = _acquisition.playbackBudget;
+
+  bool get canFallback => _track.sourceId == 'mornye:spotify-web';
+  MornyeSources get _sources => _acquisition.sources;
+  Duration get remainingBudget => _budget - _elapsed.elapsed;
+
+  /// Include time the proxy has already spent opening the upstream stream.
+  void limitRemainingTo(Duration timeRemaining) {
+    if (timeRemaining < remainingBudget) {
+      _budget = _elapsed.elapsed + timeRemaining;
+    }
+  }
+
+  void _cancel() {
+    _cancelled = true;
+    for (final operation in _active) {
+      operation.stop(_cancelledError);
+    }
+  }
+
+  Future<T> next<T>(
+    UseMornyePlayback<T> use, {
+    SourceException? previousFailure,
+    Duration? timeRemaining,
+  }) async {
+    if (timeRemaining != null) limitRemainingTo(timeRemaining);
+    // Observe an already completed cancellation signal before dispatching.
+    await Future<void>.value();
+    if (_cancelled) throw _cancelledError;
+    if (previousFailure != null &&
+        (!canFallback || !_canTryAnother(previousFailure))) {
+      throw previousFailure;
+    }
+    final catalog = _track.sourceId.replaceFirst('mornye:', '');
+    if (!_track.available) {
+      throw const SourceException(
+        'This recording is unavailable from its source.',
+      );
+    }
+    if (!_sources.has(catalog)) {
+      throw const SourceException(
+        'Enable this song’s source in Music sources.',
+      );
+    }
+
+    final providers = _providers ??= canFallback
+        ? _audioProviders()
+        : [catalog];
+    if (providers.isEmpty) {
+      throw const SourceException('Choose an audio source in Music sources.');
+    }
+    if (canFallback && _metadata == null) {
+      _metadata = await _run(
+        remainingBudget,
+        (operation) => _acquisition._original(_track, operation.abort.future),
+      );
+      if (_metadata!['is_playable'] == false ||
+          _metadata!['available'] == false) {
+        throw const SourceException(
+          'This recording is unavailable from Spotify.',
+          retryable: false,
+        );
+      }
+    }
+    var last = previousFailure;
+    while (_tried.length < providers.length) {
+      if (_cancelled) throw _cancelledError;
+      final availableTime = remainingBudget;
+      if (canFallback && availableTime <= Duration.zero) {
+        last = SourceException(
+          'Audio preparation timed out.',
+          facts: PlaybackFailureFacts.read('timeout'),
+        );
+        break;
+      }
+      final id = providers[_tried.length];
+      _tried.add(id);
+      if (!_sources.has(id)) continue;
+      final limit = !canFallback
+          ? null
+          : _tried.length == providers.length
+          ? availableTime
+          : availableTime * (2 / 3);
+      try {
+        return await _useCandidate(
+          id,
+          canFallback ? null : _track.trackId,
+          limit,
+          use,
+        );
+      } on SourceException catch (error) {
+        if (_cancelled) throw _cancelledError;
+        if (!canFallback || !_canTryAnother(error)) rethrow;
+        last = error;
+      }
+    }
+    if (_cancelled) throw _cancelledError;
+    final sourcesTried = _tried.isEmpty
+        ? ''
+        : ' using ${_tried.map(_sources.name).join(', ')}';
+    throw SourceException(
+      'Could not play this Spotify recording$sourcesTried.'
+      '${last == null ? '' : ' ${last.message}'}',
+      retryable: false,
+      facts: last?.facts,
+    );
+  }
+
+  /// A range request for an already playing stream must stay on the same file.
+  Future<T> refresh<T>(UseMornyePlayback<T> use) async {
+    final winner = _winner;
+    if (winner == null || !_sources.has(winner.$1)) {
+      throw const SourceException(
+        'The playing audio source is no longer available.',
+      );
+    }
+    return _useCandidate(
+      winner.$1,
+      winner.$2,
+      canFallback ? _acquisition.playbackBudget : null,
+      use,
+    );
+  }
+
+  Future<T> _useCandidate<T>(
+    String id,
+    String? matched,
+    Duration? limit,
+    UseMornyePlayback<T> use,
+  ) async {
+    final spent = Stopwatch()..start();
+    late String recording;
+    try {
+      final value = await _run(limit, (op) async {
+        recording =
+            matched ??
+            await _acquisition._matchAudio(
+              _track,
+              _metadata!,
+              id,
+              op.abort.future,
+            );
+        op.check();
+        final resolved = await _acquisition._resolveMatched(
+          id,
+          recording,
+          op.abort.future,
+        );
+        op.check();
+        Future<PreparedSourceAudio> download(Future<void> abort) => _acquisition
+            ._downloadMatched(id, recording, abort, forPlayback: true);
+        Future<PreparedSourceAudio> prepare() {
+          op.check();
+          if (_active.contains(op)) return download(op.abort.future);
+          // A direct stream can request temporary file preparation later.
+          var share = limit == null ? null : limit - spent.elapsed;
+          if (share != null && remainingBudget < share) share = remainingBudget;
+          return _run(share, (later) => download(later.abort.future));
+        }
+
+        return use(resolved, prepare, op.abort.future);
+      });
+      _winner = (id, recording);
+      return value;
+    } finally {
+      spent.stop();
+    }
+  }
+
+  List<String> _audioProviders() {
+    final enabled = _sources.enabled
+        .where((item) => item.audio)
+        .map((item) => item.id);
+    final preferred = _sources.audioProvider;
+    return {
+      if (preferred != null && enabled.contains(preferred)) preferred,
+      ...enabled,
+    }.toList();
+  }
+
+  static bool _canTryAnother(SourceException error) {
+    if (error is ProviderVerificationRequired) return false;
+    return error.facts?.allowsAudioFallback ?? error.retryable;
+  }
+
+  Future<T> _run<T>(
+    Duration? limit,
+    Future<T> Function(_PlaybackOperation operation) action,
+  ) async {
+    if (_cancelled) throw _cancelledError;
+    final timeout = SourceException(
+      'The audio source took too long to respond.',
+      facts: PlaybackFailureFacts.read('timeout'),
+    );
+    if (limit != null && limit <= Duration.zero) throw timeout;
+    final op = _PlaybackOperation();
+    _active.add(op);
+    _elapsed.start();
+    final timer = limit == null ? null : Timer(limit, () => op.stop(timeout));
+    try {
+      return await Future.any([
+        action(op),
+        op.abort.future.then<T>((_) => throw op.failure!),
+      ]);
+    } finally {
+      timer?.cancel();
+      _active.remove(op);
+      if (_active.isEmpty) _elapsed.stop();
+    }
+  }
+}
+
+class _PlaybackOperation {
+  final abort = Completer<void>();
+  SourceException? failure;
+  void stop(SourceException error) {
+    if (abort.isCompleted) return;
+    failure = error;
+    abort.complete();
+  }
+
+  void check() {
+    if (failure case final error?) throw error;
   }
 }

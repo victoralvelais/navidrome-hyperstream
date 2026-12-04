@@ -173,7 +173,7 @@ is a separate Python prototype and is **not connected to the client yet**.
 | iOS bridges | `apps/client/ios/Runner/AppDelegate.swift`; native route picker and accessibility appearance |
 | Windows audio fork | `apps/client/packages/just_audio_windows/`; app output enumeration/selection |
 | Import worker | `hyperstream/importer.py`, `hyperstream/__main__.py` |
-| Mornye hook | `hyperstream/mornye_hook.py` |
+| Mornye hook | `hyperstream/external_hook.py` |
 | Release automation | `tools/release.py`, `tools/release_artifacts.py`, `.github/workflows/ios-sideload.yml` |
 
 Account persistence uses iOS Keychain and Windows DPAPI, not ordinary preferences.

@@ -12,7 +12,7 @@ import 'package:hyperstream_client/services/navidrome_client.dart';
 import 'package:hyperstream_client/services/remote_folder.dart';
 import 'package:hyperstream_client/services/remote_transfer_background.dart';
 import 'package:hyperstream_client/services/remote_transfer.dart';
-import 'package:hyperstream_client/services/mornye_sources.dart';
+import 'package:hyperstream_client/services/external_sources.dart';
 
 import 'remote_folder_test.dart'
     show MemoryRemoteFs, MemoryRemoteStore, destination;

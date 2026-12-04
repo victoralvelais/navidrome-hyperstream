@@ -1,4 +1,4 @@
-name: mornye_host
+name: external_host
 description: Hyperstream's native adapter for the pinned Mornye extension runtime.
 version: 0.1.0
 publish_to: none

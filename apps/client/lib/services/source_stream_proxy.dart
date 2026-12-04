@@ -2,8 +2,8 @@ import 'dart:async';
 import 'dart:io';
 
 import '../models/source_reference.dart';
-import 'mornye_provider.dart';
-import 'mornye_sources.dart';
+import 'external_provider.dart';
+import 'external_sources.dart';
 import 'music_provider.dart';
 import 'playback_audio_probe.dart';
 import 'playback_diagnostics.dart';
@@ -14,12 +14,15 @@ class SourceStreamProxy {
   SourceStreamProxy(
     this.sources, {
     this.resolve,
+    this.resolvePreflight,
     this.onMedia,
     this.probeAudio = PlaybackAudioProbe.read,
     HttpClient Function()? client,
   }) : _client = client ?? HttpClient.new;
   final HttpClient Function() _client;
   final Future<SourceStreamMedia> Function(SourceReference)? resolve;
+  final Future<SourceStreamMedia> Function(SourceReference, Future<void>)?
+  resolvePreflight;
   final MornyeSources sources;
   final void Function(SourceReference, SourcePlaybackInfo)? onMedia;
   final Future<SourcePlaybackInfo?> Function(File, String) probeAudio;
@@ -32,6 +35,10 @@ class SourceStreamProxy {
   SourceException? failureFor(SourceReference track) =>
       _failures[track.identity];
   var _media = <String, Future<SourceStreamMedia>>{};
+  _StagedPlayback? _staged;
+  // A later byte range must use the same recording and encoding, even if
+  // our small media cache has since evicted this track's URL.
+  var _pinned = <String, ({MornyePlaybackSession session, bool prepared})>{};
   var _clients = <HttpClient>{};
   var _closed = Completer<void>();
   bool get started => _server != null;
@@ -52,7 +59,7 @@ class SourceStreamProxy {
         'Music playback is still starting. Try again.',
       );
     }
-    final id = '${track.sourceId}/${track.trackId}';
+    final id = track.identity;
     _tracks[id] = track;
     return Uri(
       scheme: 'http',
@@ -62,24 +69,58 @@ class SourceStreamProxy {
     );
   }
 
-  /// Resolves [track] into the media cache playback uses, so a caller can
-  /// report failure before changing the queue. [abort] only abandons this
-  /// wait; shared resolution continues and is reused by playback.
+  String _mediaKey(SourceReference track) =>
+      '${track.identity}@${sources.revision}';
+
+  // A new selection belongs to its caller until native playback consumes it.
+  // In particular, stopping/resetting the previous player must not cancel it.
   Future<void> preflight(SourceReference track, Future<void> abort) async {
-    final id = '${track.sourceId}/${track.trackId}';
-    final media = _resolve(id, track, _media, _closed.future);
-    final cancelled = Completer<void>();
+    _discardStaged();
+    final staged = _StagedPlayback(_mediaKey(track));
+    _staged = staged;
+    staged.media = Future.sync(
+      () =>
+          resolvePreflight?.call(track, staged.abort.future) ??
+          _acquire(track, staged.abort.future),
+    );
     unawaited(
       abort.then((_) {
-        if (!cancelled.isCompleted) {
-          cancelled.completeError(
-            const SourceException('Playback cancelled.', retryable: false),
-          );
-        }
+        if (identical(_staged, staged)) _discardStaged();
       }),
     );
-    unawaited(media.then((_) {}, onError: (Object _) {}));
-    await Future.any<void>([media, cancelled.future]);
+    try {
+      await Future.any<void>([
+        staged.media.then<void>((_) {}),
+        staged.abort.future.then<void>((_) {
+          throw const SourceException('Playback cancelled.', retryable: false);
+        }),
+      ]);
+      if (staged.id != _mediaKey(track)) {
+        throw const SourceException(
+          'Your music sources changed. Try playing this song again.',
+        );
+      }
+      staged.ready = true;
+    } catch (_) {
+      if (identical(_staged, staged)) _discardStaged();
+      rethrow;
+    }
+  }
+
+  void _discardStaged() {
+    final staged = _staged;
+    if (staged == null) return;
+    _staged = null;
+    staged.abort.complete();
+    unawaited(_disposeMedia(staged.media));
+  }
+
+  static Future<void> _disposeMedia(Future<SourceStreamMedia> media) async {
+    try {
+      await (await media).file?.dispose();
+    } on Object {
+      // Cancelled resolutions and files already released by the player.
+    }
   }
 
   Future<SourceStreamMedia> _resolve(
@@ -99,47 +140,26 @@ class SourceStreamProxy {
         }
       }
     }
+    if (!identical(cache, _media)) {
+      throw const SourceException('Playback cancelled.', retryable: false);
+    }
+    final staged = _staged;
+    if (!refresh && staged != null && staged.ready && staged.id == id) {
+      _staged = null;
+      _pinned.remove(id);
+      final previous = cache[id];
+      if (previous != null) unawaited(_disposeMedia(previous));
+      cache[id] = staged.media;
+      // File preparation on a later transport failure uses the same signal.
+      unawaited(abort.then((_) => staged.abort.complete()));
+      return staged.media;
+    }
     final existing = cache[id];
     if (existing != null) return existing;
-    // Insert before running the resolver, including a synchronous failure.
-    final pending = Future<SourceStreamMedia>.microtask(() async {
-      if (resolve != null) return await resolve!(track);
-      final acquisition = MornyeAcquisition(sources);
-      Future<PreparedSourceAudio> prepare() =>
-          acquisition.download(track, abort, forPlayback: true);
-      final result = await acquisition.resolve(track, abort);
-      if (result['prepare'] == true) {
-        return SourceStreamMedia(file: await prepare());
-      }
-      final uri = Uri.tryParse(result['url'] as String? ?? '');
-      if (uri == null ||
-          uri.scheme != 'https' ||
-          uri.host.isEmpty ||
-          uri.userInfo.isNotEmpty ||
-          InternetAddress.tryParse(uri.host) != null ||
-          uri.host == 'localhost') {
-        throw const SourceException(
-          'This source did not return a valid stream.',
-        );
-      }
-      final reportedRate = result['bitrate_kbps'];
-      return SourceStreamMedia(
-        uri: uri,
-        sourceId: result['sourceId'] as String?,
-        format: result['format'] as String?,
-        bitRate:
-            reportedRate is num &&
-                reportedRate.isFinite &&
-                reportedRate >= 1 &&
-                reportedRate <= 10000
-            ? reportedRate.round()
-            : null,
-        headers: result['headers'] is Map
-            ? Map<String, dynamic>.from(result['headers'] as Map)
-            : const {},
-        prepare: result['prepareOnFailure'] == true ? prepare : null,
-      );
-    });
+    final winner = _pinned[id];
+    final pending = winner == null
+        ? Future.microtask(() => _acquire(track, abort))
+        : _renewMedia(winner.session, prepared: winner.prepared);
     cache[id] = pending;
     try {
       return await pending;
@@ -149,13 +169,81 @@ class SourceStreamProxy {
     }
   }
 
+  Future<SourceStreamMedia> _acquire(
+    SourceReference track,
+    Future<void> abort,
+  ) async {
+    if (resolve != null) return await resolve!(track);
+    final session = MornyeAcquisition(sources).playback(track, abort);
+    return _nextMedia(session);
+  }
+
+  Future<SourceStreamMedia> _nextMedia(
+    MornyePlaybackSession session, {
+    SourceException? previousFailure,
+    Duration? timeRemaining,
+  }) => session.next<SourceStreamMedia>(
+    (result, prepare, _) => _sourceMedia(session, result, prepare),
+    previousFailure: previousFailure,
+    timeRemaining: timeRemaining,
+  );
+
+  Future<SourceStreamMedia> _renewMedia(
+    MornyePlaybackSession session, {
+    required bool prepared,
+  }) => session.refresh<SourceStreamMedia>((result, prepare, _) async {
+    final media = prepared
+        ? SourceStreamMedia(file: await prepare(), session: session)
+        : await _sourceMedia(session, result, prepare);
+    media.audioStarted = true;
+    return media;
+  });
+
+  Future<SourceStreamMedia> _sourceMedia(
+    MornyePlaybackSession session,
+    Map<String, dynamic> result,
+    Future<PreparedSourceAudio> Function() prepare,
+  ) async {
+    if (result['prepare'] == true) {
+      return SourceStreamMedia(file: await prepare(), session: session);
+    }
+    final uri = Uri.tryParse(result['url'] as String? ?? '');
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        InternetAddress.tryParse(uri.host) != null ||
+        uri.host == 'localhost') {
+      throw const SourceException('This source did not return a valid stream.');
+    }
+    final reportedRate = result['bitrate_kbps'];
+    return SourceStreamMedia(
+      uri: uri,
+      session: session,
+      sourceId: result['sourceId'] as String?,
+      format: result['format'] as String?,
+      bitRate:
+          reportedRate is num &&
+              reportedRate.isFinite &&
+              reportedRate >= 1 &&
+              reportedRate <= 10000
+          ? reportedRate.round()
+          : null,
+      headers: result['headers'] is Map
+          ? Map<String, dynamic>.from(result['headers'] as Map)
+          : const {},
+      prepare: result['prepareOnFailure'] == true ? prepare : null,
+    );
+  }
+
   Future<void> _serve(HttpRequest request) async {
     // Old requests keep their own cache/cancellation generation. A late failure
     // must never remove a replacement stream or overwrite its error state.
     final closed = _closed;
     final cache = _media;
+    final pins = _pinned;
     final clients = _clients;
-    final client = _client()..connectionTimeout = const Duration(seconds: 30);
+    var client = _client()..connectionTimeout = const Duration(seconds: 30);
     clients.add(client);
     String? id;
     SourceStreamMedia? usedMedia;
@@ -177,6 +265,16 @@ class SourceStreamProxy {
         final track = _tracks[request.uri.pathSegments[1]];
         final media = usedMedia;
         if (track != null && media != null) {
+          final session = media.session;
+          final mediaId = id;
+          if (mediaId != null &&
+              request.method == 'GET' &&
+              request.response.statusCode != 416 &&
+              session != null &&
+              session.canFallback) {
+            media.audioStarted = true;
+            pins[mediaId] = (session: session, prepared: media.file != null);
+          }
           _failures.remove(track.identity);
           readyVersions[track.identity] = ++_readySequence;
           final sourceId =
@@ -228,7 +326,7 @@ class SourceStreamProxy {
       }
       activeTrack = track;
       readyVersionAtStart = readyVersions[track.identity];
-      id = '${parts[1]}@${sources.revision}';
+      id = _mediaKey(track);
       if (!sources.has(track.sourceId.replaceFirst('mornye:', ''))) {
         throw const SourceException('Enable this provider in Music sources.');
       }
@@ -243,57 +341,132 @@ class SourceStreamProxy {
         if (closed.isCompleted) return;
         usedMedia = media;
       }
-      if (media.file case final prepared?) {
-        await _serveFile(request, prepared.file, onReady: ready);
-      } else {
-        HttpClientResponse? upstream;
-        for (var attempt = 0; attempt < 2; attempt++) {
-          upstream = await _open(client, request, media);
-          if (closed.isCompleted) return;
-          if (![401, 403].contains(upstream.statusCode) || attempt == 1) break;
-          await upstream.drain<void>();
-          media = await _resolve(
-            id,
-            track,
-            cache,
-            closed.future,
-            refresh: true,
-          );
-          if (closed.isCompleted) return;
-          usedMedia = media;
-          if (media.file != null) {
-            await _serveFile(request, media.file!.file, onReady: ready);
-            return;
-          }
+      final spotify = track.sourceId == 'mornye:spotify-web';
+      var deadline = const Duration(seconds: 60);
+      final budget = media.session?.remainingBudget;
+      if (!media.audioStarted &&
+          budget != null &&
+          watch.elapsed + budget < deadline) {
+        deadline = watch.elapsed + budget;
+      }
+      var refreshedAccess = false;
+      while (!closed.isCompleted) {
+        final currentEntry = cache[id];
+        usedMedia = media;
+        if (media.file case final file?) {
+          await _serveFile(request, file.file, onReady: ready);
+          break;
         }
-        if (upstream == null ||
-            ![200, 206, 416].contains(upstream.statusCode)) {
-          if (media.prepare != null) {
-            await upstream?.drain<void>();
-            if (closed.isCompleted) return;
-            // Share preparation with concurrent HEAD/range requests.
-            final prepared = media.prepared ??= media.prepare!().then(
-              (file) => SourceStreamMedia(file: file),
+
+        HttpClientResponse upstream;
+        try {
+          final remaining = deadline - watch.elapsed;
+          if (spotify && remaining <= Duration.zero) {
+            throw TimeoutException('Audio connection timed out');
+          }
+          final openTimeout = remaining < const Duration(seconds: 20)
+              ? remaining
+              : const Duration(seconds: 20);
+          final connection = _open(client, request, media);
+          upstream = await (spotify
+              ? connection.timeout(openTimeout)
+              : connection);
+          if (closed.isCompleted) return;
+          final status = upstream.statusCode;
+          if (![200, 206, 416].contains(status)) {
+            await upstream.drain<void>().timeout(
+              spotify ? deadline - watch.elapsed : const Duration(seconds: 30),
             );
-            cache[id] = prepared;
-            try {
-              media = await prepared;
-            } on Object {
-              if (identical(cache[id], prepared)) cache.remove(id);
-              rethrow;
-            }
             if (closed.isCompleted) return;
-            usedMedia = media;
-            await _serveFile(request, media.file!.file, onReady: ready);
-            if (!closed.isCompleted) sources.issue.value = null;
-            return;
+            if ((!spotify || media.audioStarted) &&
+                !refreshedAccess &&
+                [401, 403].contains(status)) {
+              refreshedAccess = true;
+              media = await _resolve(
+                id,
+                track,
+                cache,
+                closed.future,
+                refresh: true,
+              );
+              continue;
+            }
+            final facts = PlaybackFailureFacts.read('HTTP $status');
+            if (!media.audioStarted &&
+                media.prepare != null &&
+                (!spotify || facts.allowsAudioFallback)) {
+              final session = media.session;
+              if (spotify) session?.limitRemainingTo(deadline - watch.elapsed);
+              final prepared = media.prepared ??= media.prepare!().then(
+                (file) => SourceStreamMedia(file: file, session: session),
+              );
+              if (identical(cache[id], currentEntry)) cache[id] = prepared;
+              try {
+                media = await prepared;
+              } catch (_) {
+                if (identical(cache[id], prepared)) {
+                  if (currentEntry == null) {
+                    cache.remove(id);
+                  } else {
+                    cache[id] = currentEntry;
+                  }
+                }
+                rethrow;
+              }
+              if (closed.isCompleted) return;
+              continue;
+            }
+            throw SourceException(
+              status == 404
+                  ? 'This audio source could not provide this recording.'
+                  : 'The audio source is unavailable. Try another source.',
+              facts: facts,
+              retryable: facts.retryable,
+            );
           }
-          throw const SourceException(
-            'The audio source is unavailable. Try another source.',
+        } on Object catch (error) {
+          if (closed.isCompleted) return;
+          final session = media.session;
+          if (media.audioStarted ||
+              session == null ||
+              (!session.canFallback && media.alternate == null) ||
+              watch.elapsed >= deadline) {
+            rethrow;
+          }
+          // Close this candidate's outstanding redirect/read before advancing.
+          client.close(force: true);
+          clients.remove(client);
+          client = _client()..connectionTimeout = const Duration(seconds: 30);
+          clients.add(client);
+          final facts = PlaybackFailureFacts.read(error.toString());
+          final failure = error is SourceException
+              ? error
+              : SourceException(
+                  'Playback could not reach this music source.',
+                  facts: facts,
+                  retryable: facts.retryable,
+                );
+          final alternate = media.alternate ??= _nextMedia(
+            session,
+            previousFailure: failure,
+            timeRemaining: deadline - watch.elapsed,
           );
+          media = await alternate;
+          if (closed.isCompleted) return;
+          if (identical(cache[id], currentEntry)) cache[id] = alternate;
+          continue;
         }
-        ready();
+
+        // A parallel HEAD/range may already have initiated the handoff.
+        // Once selected, all successful responses must describe that media.
+        final replacement = media.alternate ?? media.prepared;
+        if (replacement != null) {
+          await upstream.drain<void>().timeout(const Duration(seconds: 20));
+          media = await replacement;
+          continue;
+        }
         request.response.statusCode = upstream.statusCode;
+        ready();
         for (final name in [
           HttpHeaders.contentTypeHeader,
           HttpHeaders.contentLengthHeader,
@@ -310,6 +483,7 @@ class SourceStreamProxy {
         } else {
           await upstream.drain<void>();
         }
+        break;
       }
       if (!closed.isCompleted) sources.issue.value = null;
     } on Object catch (error) {
@@ -322,6 +496,7 @@ class SourceStreamProxy {
             try {
               final media = await cached;
               if (currentFailure() &&
+                  !media.audioStarted &&
                   identical(media, usedMedia) &&
                   identical(cache[id], cached)) {
                 cache.remove(id);
@@ -504,6 +679,7 @@ class SourceStreamProxy {
     _server = null;
     final pending = List.of(_media.values);
     _media = {};
+    _pinned = {};
     for (final client in _clients) {
       client.close(force: true);
     }
@@ -527,10 +703,19 @@ class SourceStreamProxy {
   }
 
   Future<void> close() async {
+    _discardStaged();
     final cleanup = _retire();
     await cleanup.$1;
     await cleanup.$2;
   }
+}
+
+class _StagedPlayback {
+  _StagedPlayback(this.id);
+  final String id;
+  final abort = Completer<void>();
+  late final Future<SourceStreamMedia> media;
+  bool ready = false;
 }
 
 class SourceStreamMedia {
@@ -539,6 +724,7 @@ class SourceStreamMedia {
     this.file,
     this.headers = const {},
     this.prepare,
+    this.session,
     this.sourceId,
     this.format,
     this.bitRate,
@@ -552,6 +738,9 @@ class SourceStreamMedia {
   final PreparedSourceAudio? file;
   final Map<String, dynamic> headers;
   final Future<PreparedSourceAudio> Function()? prepare;
+  final MornyePlaybackSession? session;
+  bool audioStarted = false;
+  Future<SourceStreamMedia>? alternate;
   Future<SourceStreamMedia>? prepared;
   final created = DateTime.now();
 }

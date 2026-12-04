@@ -10,6 +10,7 @@ import 'package:just_audio/just_audio.dart';
 
 import '../models/library.dart';
 import '../models/source_reference.dart';
+import 'external_sources.dart';
 import 'music_sources.dart';
 import 'music_provider.dart';
 import 'app_preferences.dart';
@@ -259,6 +260,7 @@ class PlaybackService extends BaseAudioHandler {
   int _healthyReloads = 0;
   DateTime? _healthyPlaybackSince;
   bool _reconnectWanted = false;
+  bool _loadingRecovery = false;
   bool get reconnecting => _reconnectWanted;
   bool get canRetryPlayback =>
       _retrySnapshot != null && _queueClient?.isClosed == false;
@@ -815,6 +817,7 @@ class PlaybackService extends BaseAudioHandler {
     _requestedArtwork.clear();
     _clearListening();
     _loading = true;
+    _loadingRecovery = automaticRecovery || verificationRecovery;
     _selectSongSettings(SongPlaybackStore.keyFor(client, tracks[index]));
     _playWhenReady = autoplay;
     _checkpointState = null;
@@ -991,6 +994,8 @@ class PlaybackService extends BaseAudioHandler {
             _publishState();
           }
         }
+      } finally {
+        if (revision == _revision) _loadingRecovery = false;
       }
     });
     return _pending;
@@ -1752,10 +1757,7 @@ class PlaybackService extends BaseAudioHandler {
             ),
     );
     final sourceIssue = sourceFailure?.message;
-    final needsVerification =
-        sourceIssue != null &&
-        failedTrack?.source != null &&
-        MusicSources.instance.needsPlaybackVerification(failedTrack!.source!);
+    final needsVerification = sourceFailure is ProviderVerificationRequired;
     final wantedPlayback = _playWhenReady || _reconnectWanted;
     final now = _timerClock();
     if (_healthyPlaybackSince != null &&
@@ -1825,6 +1827,21 @@ class PlaybackService extends BaseAudioHandler {
     } finally {
       if (_sourceVerificationEpoch == epoch) _sourceVerificationEpoch = null;
     }
+  }
+
+  /// An explicit selection may still be resolving while the previous queue
+  /// has a scheduled or in-flight recovery. Keep healthy playback running.
+  void cancelPendingRecovery({Future<void>? supersededLoad}) {
+    // A widget leaving during its native handoff may only retire its own load.
+    if (supersededLoad != null && !identical(supersededLoad, _pending)) return;
+    _cancelReconnect();
+    if (!_loading || (supersededLoad == null && !_loadingRecovery)) return;
+    ++_revision;
+    _abandonLoad();
+    _loadingRecovery = false;
+    _loading = false;
+    _playWhenReady = false;
+    _publishState();
   }
 
   void _cancelReconnect({bool resetBudget = true}) {

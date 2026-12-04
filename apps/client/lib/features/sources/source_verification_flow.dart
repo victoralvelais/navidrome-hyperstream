@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-import '../../services/mornye_sources.dart';
+import '../../services/external_sources.dart';
 import '../../services/music_provider.dart';
 
 /// Presents above the active route, including Now Playing and camera sheets.

@@ -57,7 +57,13 @@ class PlaybackFailureFacts {
       if (text.contains('no active accounts') ||
           text.contains('no available accounts'))
         'provider-account-unavailable',
-      if (statuses.contains(401) || statuses.contains(403)) 'access-rejected',
+      if (statuses.any(const {401, 403, 451}.contains) ||
+          text.contains('forbidden') ||
+          text.contains('unauthorized') ||
+          text.contains('access denied') ||
+          text.contains('geo_blocked') ||
+          text.contains('geo-blocked'))
+        'access-rejected',
       if (statuses.contains(404) ||
           text.contains('track_unavailable') ||
           text.contains('track unavailable') ||
@@ -101,6 +107,22 @@ class PlaybackFailureFacts {
     'reasons': reasons,
     if (httpStatuses.isNotEmpty) 'http_status': httpStatuses,
   };
+
+  /// A different enabled source may serve the same recording for these
+  /// failures. Any additional reason requiring user action takes precedence.
+  bool get allowsAudioFallback => reasons.every(
+    const {
+      'recording-unavailable',
+      'timeout',
+      'provider-unavailable',
+      'upstream-service-error',
+      'connection-error',
+      'runtime-busy',
+      'all-audio-providers-failed',
+      'incomplete-provider-response',
+      'unexpected-response-format',
+    }.contains,
+  );
 
   /// These failures already exhausted extension retries or need user action.
   /// Retrying from the native player would repeat the whole provider chain.

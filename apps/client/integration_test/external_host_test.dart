@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
-import 'package:mornye_host/mornye_host.dart';
+import 'package:external_host/external_host.dart';
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();

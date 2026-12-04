@@ -5,10 +5,15 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:hyperstream_client/models/source_reference.dart';
-import 'package:hyperstream_client/services/mornye_provider.dart';
-import 'package:hyperstream_client/services/mornye_sources.dart';
+import 'package:hyperstream_client/services/external_provider.dart';
+import 'package:hyperstream_client/services/external_sources.dart';
 import 'package:hyperstream_client/services/music_provider.dart';
 import 'package:hyperstream_client/services/source_stream_proxy.dart';
+
+const _spotifyTrack = SourceReference(
+  sourceId: 'mornye:spotify-web',
+  trackId: 'spotify:track:123',
+);
 
 void main() {
   late MornyeSources sources;
@@ -32,36 +37,259 @@ void main() {
     ];
   });
   tearDown(() => sources.dispose());
-  test(
-    'cancelling preflight abandons the caller and reuses the resolution',
-    () async {
-      final abort = Completer<void>();
-      final started = Completer<void>();
-      final prepared = Completer<SourceStreamMedia>();
-      var resolves = 0;
-      final proxy = SourceStreamProxy(
-        sources,
-        resolve: (_) {
-          resolves++;
-          started.complete();
-          return prepared.future;
-        },
-      );
-      addTearDown(proxy.close);
-      final first = proxy.preflight(track, abort.future);
-      final cancelled = expectLater(first, throwsA(isA<SourceException>()));
-      await started.future;
-      abort.complete();
-      await cancelled;
+  test('Spotify preflight hands resolved audio to the native player', () async {
+    final choices = <String, String>{};
+    final spotifySources =
+        MornyeSources(
+            read: (key) async => choices[key],
+            write: (key, value) async => choices[key] = value,
+          )
+          ..extensions = [
+            ...sources.extensions,
+            for (final id in ['spotify-web', 'qobuz-web'])
+              MornyeExtension({
+                'id': id,
+                'display_name': id,
+                'version': '1.0.0',
+                'download_url': 'https://example.test/package',
+                'sha256': 'test',
+                'audio': id != 'spotify-web',
+                'installed': true,
+                'enabled': true,
+              }),
+          ];
+    addTearDown(spotifySources.dispose);
+    await spotifySources.choose(audio: 'qobuz-web');
 
-      final second = proxy.preflight(track, Completer<void>().future);
-      prepared.complete(
-        SourceStreamMedia(uri: Uri.https('audio.example', '/test')),
-      );
-      await second;
-      expect(resolves, 1);
-    },
-  );
+    final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => upstream.close(force: true));
+    upstream.listen((request) async {
+      if (request.method == 'GET') {
+        if (request.uri.path == '/qobuz-web') {
+          request.response.add([1, 2, 3]);
+        } else {
+          request.response.add([4, 5, 6]);
+        }
+      }
+      await request.response.close();
+    });
+    final resolvedWith = <String?>[];
+    final proxy = SourceStreamProxy(
+      spotifySources,
+      resolve: (_) async {
+        final audio = spotifySources.audioProvider;
+        resolvedWith.add(audio);
+        return SourceStreamMedia(
+          uri: Uri.parse('http://127.0.0.1:${upstream.port}/$audio'),
+        );
+      },
+    );
+    addTearDown(proxy.close);
+    await proxy.start();
+
+    await proxy.preflight(_spotifyTrack, Completer<void>().future);
+    final url = proxy.uri(_spotifyTrack);
+    expect((await http.head(url)).statusCode, 200);
+    expect((await http.get(url)).bodyBytes, [1, 2, 3]);
+    expect(resolvedWith, ['qobuz-web']);
+
+    await spotifySources.choose(audio: 'tidal-web');
+    await proxy.preflight(_spotifyTrack, Completer<void>().future);
+    expect((await http.head(url)).statusCode, 200);
+    expect((await http.get(url)).bodyBytes, [4, 5, 6]);
+    expect(resolvedWith, ['qobuz-web', 'tidal-web']);
+  });
+
+  for (final (firstGetSucceeded, expired) in [
+    (false, false),
+    (true, false),
+    (true, true),
+  ]) {
+    test(
+      expired
+          ? 'Spotify refreshes an expired URL without rematching the playing song'
+          : firstGetSucceeded
+          ? 'Spotify stays on the stream that served the first audio bytes'
+          : 'Spotify native range falls back after successful HEAD and Qobuz 404',
+      () async {
+        final spotifySources = _SpotifySources();
+        addTearDown(spotifySources.dispose);
+        final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => upstream.close(force: true));
+        final streams = <String>[];
+        upstream.listen((request) async {
+          streams.add(request.uri.path);
+          if (request.uri.path == '/qobuz-web') {
+            if (request.headers.value('Range') != null) {
+              request.response.statusCode = expired ? 403 : 404;
+            } else if (request.method == 'GET') {
+              request.response.add([0, 1, 2, 3]);
+            }
+          } else {
+            request.response.statusCode = 206;
+            request.response.headers.set('Content-Range', 'bytes 1-3/4');
+            request.response.add([1, 2, 3]);
+          }
+          await request.response.close();
+        });
+        final published = <SourcePlaybackInfo>[];
+        final proxy = SourceStreamProxy(
+          spotifySources,
+          client: () => _MappedClient(upstream.port),
+          onMedia: (_, info) => published.add(info),
+        );
+        addTearDown(proxy.close);
+        await proxy.start();
+        await proxy.preflight(_spotifyTrack, Completer<void>().future);
+        final uri = proxy.uri(_spotifyTrack);
+        if (firstGetSucceeded) {
+          expect((await http.get(uri)).bodyBytes, [0, 1, 2, 3]);
+        } else {
+          expect((await http.head(uri)).statusCode, 200);
+        }
+        final response = await http.get(uri, headers: {'Range': 'bytes=1-3'});
+        if (firstGetSucceeded && !expired) {
+          expect(response.statusCode, 502);
+          expect(streams, ['/qobuz-web', '/qobuz-web']);
+          expect(published.single.sourceId, 'mornye:qobuz-web');
+        } else {
+          expect(response.statusCode, 206);
+          expect(response.headers['content-range'], 'bytes 1-3/4');
+          expect(response.bodyBytes, [1, 2, 3]);
+          expect(streams, [
+            '/qobuz-web',
+            '/qobuz-web',
+            expired ? '/qobuz-refreshed' : '/tidal-web',
+          ]);
+          expect(
+            published.last.sourceId,
+            expired ? 'mornye:qobuz-web' : 'mornye:tidal-web',
+          );
+          expect(proxy.failureFor(_spotifyTrack), isNull);
+          expect(spotifySources.issue.value, isNull);
+        }
+        expect(spotifySources.calls, [
+          ('spotify-web', 'getTrack'),
+          ('qobuz-web', 'checkAvailability'),
+          ('qobuz-web', 'hyperstreamResolve'),
+          if (expired) ('qobuz-web', 'hyperstreamResolve'),
+          if (!firstGetSucceeded) ...[
+            ('tidal-web', 'checkAvailability'),
+            ('tidal-web', 'hyperstreamResolve'),
+          ],
+        ]);
+      },
+    );
+  }
+
+  test('cancelling unclaimed preflight cancels resolution and allows a fresh retry', () async {
+    final abort = Completer<void>();
+    final started = Completer<void>();
+    final abandoned = Completer<void>();
+    final stale = Completer<SourceStreamMedia>();
+    var resolves = 0;
+    final proxy = SourceStreamProxy(
+      sources,
+      resolvePreflight: (_, cancellation) async {
+        if (++resolves == 1) {
+          unawaited(cancellation.then((_) => abandoned.complete()));
+          started.complete();
+          return stale.future;
+        }
+        return SourceStreamMedia(uri: Uri.https('audio.example', '/fresh'));
+      },
+    );
+    addTearDown(() async {
+      if (!stale.isCompleted) {
+        stale.completeError(const SourceException('Abandoned Qobuz error'));
+      }
+      await proxy.close();
+    });
+    final first = proxy.preflight(track, abort.future);
+    final cancelled = expectLater(first, throwsA(isA<SourceException>()));
+    await started.future;
+    abort.complete();
+    await cancelled;
+
+    await abandoned.future.timeout(const Duration(seconds: 2));
+    await proxy.preflight(track, Completer<void>().future);
+    expect(resolves, 2);
+    stale.completeError(const SourceException('Abandoned Qobuz error'));
+    await Future<void>.delayed(Duration.zero);
+    expect(proxy.failureFor(track), isNull);
+    expect(sources.issue.value, isNull);
+  });
+
+  for (final stillPreparing in [false, true]) {
+    test(
+      'restart after a 404 preserves ${stillPreparing ? 'pending' : 'ready'} replacement preflight',
+      () async {
+        const replacement = SourceReference(
+          sourceId: 'mornye:tidal-web',
+          trackId: 'tidal:replacement',
+        );
+        final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => upstream.close(force: true));
+        upstream.listen((request) async {
+          if (request.uri.path == '/unavailable') {
+            request.response.statusCode = 404;
+          } else {
+            request.response.add([1, 2, 3]);
+          }
+          await request.response.close();
+        });
+        SourceStreamMedia media(String path) => SourceStreamMedia(
+          uri: Uri.parse('http://127.0.0.1:${upstream.port}/$path'),
+        );
+        final prepared = Completer<SourceStreamMedia>();
+        final preparing = Completer<void>();
+        var replacementResolves = 0;
+        final proxy = SourceStreamProxy(
+          sources,
+          resolve: (reference) async {
+            if (reference.identity == track.identity) {
+              return media('unavailable');
+            }
+            replacementResolves++;
+            if (!preparing.isCompleted) preparing.complete();
+            return prepared.future;
+          },
+        );
+        addTearDown(() async {
+          if (!prepared.isCompleted) prepared.complete(media('replacement'));
+          await proxy.close();
+        });
+        await proxy.start();
+        expect((await http.get(proxy.uri(track))).statusCode, 502);
+        expect(proxy.failureFor(track), isNotNull);
+        final retiredUri = proxy.uri(replacement);
+        final preflight = proxy.preflight(
+          replacement,
+          Completer<void>().future,
+        );
+        await preparing.future;
+        if (!stillPreparing) {
+          prepared.complete(media('replacement'));
+          await preflight;
+        }
+
+        await proxy.restart().timeout(const Duration(seconds: 2));
+        final activeUri = proxy.uri(replacement);
+        expect(activeUri, isNot(retiredUri));
+        if (stillPreparing) prepared.complete(media('replacement'));
+        await preflight;
+        expect((await http.get(activeUri)).bodyBytes, [1, 2, 3]);
+        expect(replacementResolves, 1);
+        expect(proxy.failureFor(track), isNull);
+        expect(proxy.failureFor(replacement), isNull);
+        expect(sources.issue.value, isNull);
+
+        await proxy.restart();
+        expect((await http.get(proxy.uri(replacement))).bodyBytes, [1, 2, 3]);
+        expect(replacementResolves, 2);
+      },
+    );
+  }
 
   test(
     'a late failed range cannot replace the same recording’s ready state',
@@ -622,6 +850,52 @@ void main() {
         expect(sources.issue.value, isNull);
       },
     );
+  }
+}
+
+class _SpotifySources extends MornyeSources {
+  _SpotifySources() {
+    audioProvider = 'qobuz-web';
+    extensions = [
+      for (final id in ['spotify-web', 'qobuz-web', 'tidal-web'])
+        MornyeExtension({
+          'id': id,
+          'display_name': id,
+          'version': '1.0.0',
+          'download_url': 'https://example.test/package',
+          'sha256': 'test',
+          'audio': id != 'spotify-web',
+          'installed': true,
+          'enabled': true,
+        }),
+    ];
+  }
+
+  final calls = <(String, String)>[];
+  var _qobuzResolutions = 0;
+
+  @override
+  Future<dynamic> execute(
+    Map<String, dynamic> request, {
+    Future<void>? abort,
+  }) async {
+    final id = request['id'] as String;
+    final method = request['method'] as String;
+    calls.add((id, method));
+    return switch (method) {
+      'getTrack' => {
+        'id': _spotifyTrack.trackId,
+        'name': 'Song',
+        'artists': 'Artist',
+      },
+      'checkAvailability' => {'available': true, 'track_id': '$id-match'},
+      'hyperstreamResolve' => {
+        'url': id == 'qobuz-web' && ++_qobuzResolutions > 1
+            ? 'https://media.example.test/qobuz-refreshed'
+            : 'https://media.example.test/$id',
+      },
+      _ => throw StateError('Unexpected extension method $method'),
+    };
   }
 }
 
