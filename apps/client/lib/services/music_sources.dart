@@ -7,8 +7,8 @@ import 'package:http/http.dart' as http;
 import '../models/source_reference.dart';
 import 'account_store.dart';
 import 'music_provider.dart';
-import 'mornye_sources.dart';
-import 'mornye_provider.dart';
+import 'external_sources.dart';
+import 'external_provider.dart';
 import 'music_link.dart';
 import 'source_stream_proxy.dart';
 
@@ -241,7 +241,7 @@ class MusicSources extends ChangeNotifier {
   }
 
   /// Resolves one online recording before a caller replaces the queue. The
-  /// result stays in the playback cache; other sources are not checked here.
+  /// prepared audio is handed to the player, including a Spotify source match.
   Future<void> preflightPlayback(
     SourceReference track,
     Future<void> abort,
@@ -258,11 +258,9 @@ class MusicSources extends ChangeNotifier {
     if (!track.sourceId.startsWith('mornye:') || extensions == null) {
       return false;
     }
-    final catalog = track.sourceId.substring(7);
-    final audio = catalog == 'spotify-web'
-        ? extensions!.audioProvider
-        : catalog;
-    return audio != null && extensions!.verification.value == audio;
+    final failure = playbackFailure(track);
+    return failure is ProviderVerificationRequired &&
+        extensions!.verification.value == failure.providerId;
   }
 
   Future<bool> verifyPlayback(SourceReference track) async {

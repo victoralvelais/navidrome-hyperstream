@@ -22,9 +22,9 @@ fn dispatch(request: Value) -> Result<Value, String> {
 }
 
 /// Input is a NUL-terminated UTF-8 JSON string, owned by the caller. Output
-/// remains owned by Rust until hyperstream_mornye_free is called exactly once.
+/// remains owned by Rust until hyperstream_external_free is called exactly once.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hyperstream_mornye_call(input: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn hyperstream_external_call(input: *const c_char) -> *mut c_char {
     let result = catch_unwind(AssertUnwindSafe(|| {
         if input.is_null() {
             return Err("Missing request".to_owned());
@@ -48,7 +48,7 @@ pub unsafe extern "C" fn hyperstream_mornye_call(input: *const c_char) -> *mut c
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hyperstream_mornye_free(value: *mut c_char) {
+pub unsafe extern "C" fn hyperstream_external_free(value: *mut c_char) {
     if !value.is_null() {
         drop(unsafe { CString::from_raw(value) });
     }

@@ -87,7 +87,7 @@ Local builds and Flutter tests also require Rust 1.99.0, installed with
 `rustup toolchain install 1.99.0 --profile minimal`. Keep Cargo on PATH. Flutter's
 build hook compiles the extension runtime automatically; the first build takes
 longer. GitHub Actions installs these prerequisites. See the
-[native host build notes](apps/client/packages/mornye_host/UPSTREAM.md).
+[native host build notes](apps/client/packages/external_host/UPSTREAM.md).
 
 Flutter is installed at `D:\Tools\flutter` on this PC. From the repository root:
 
@@ -164,7 +164,7 @@ not a pinned production deployment.
 
 ## Mornye handoff
 
-The candidate entry point is `hyperstream.mornye_hook:on_track`, using the
+The candidate entry point is `hyperstream.external_hook:on_track`, using the
 [documented completion-hook interface](https://github.com/mornyeapp/Mornye-Python/blob/main/docs/guide/automation.md).
 Set `HYPERSTREAM_ROOT` to a dedicated directory and configure Mornye to download
 unconverted FLAC into its `inbox` subdirectory. The hook queues an import; the

@@ -74,9 +74,9 @@ including unsigned iOS packaging. No account data is needed to build or test.
 Mornye and its linked libraries retain their licenses; the Hyperstream adapter
 source is Apache-2.0. The combined dynamic library includes LGPL-3.0-only Mornye
 code. Full notices are bundled in the app's open-source licenses screen and in
-`apps/client/assets/licenses/MORNYE-NOTICES.txt`.
+`apps/client/assets/licenses/EXTERNAL-NOTICES.txt`.
 
-Generate notices from the locked graph with `tools/generate_mornye_notices.py`.
+Generate notices from the locked graph with `tools/generate_external_notices.py`.
 Package versions, source references, build configuration and the lockfile are
 public; device keys, verification grants, provider settings and resolved audio
 URLs are not repository configuration.

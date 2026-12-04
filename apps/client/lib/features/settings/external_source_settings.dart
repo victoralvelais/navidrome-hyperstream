@@ -1,7 +1,7 @@
 import 'package:hyperstream_client/widgets/app_icon.dart';
 import 'package:flutter/material.dart';
 
-import '../../services/mornye_sources.dart';
+import '../../services/external_sources.dart';
 import '../../services/music_provider.dart';
 import '../../widgets/glass_surface.dart';
 import '../sources/source_verification_flow.dart';
@@ -209,6 +209,8 @@ class _MornyeSourceSettingsState extends State<MornyeSourceSettings> {
               initialValue: sources.audioProvider,
               decoration: const InputDecoration(
                 labelText: 'Audio source for Spotify',
+                helperText: 'Playback tries this source first, then other enabled audio sources.',
+                helperMaxLines: 3,
               ),
               items: [
                 for (final e in sources.enabled.where((e) => e.audio))

@@ -1,7 +1,7 @@
 Hyperstream native music extension runtime
 Includes Mornye core, network, providers and extensions (LGPL-3.0-only).
 Corresponding source: https://github.com/mornyeapp/Mornye/tree/45df9860661e9c4e731ef26a60c44b2b5d8cf125
-Hyperstream adapter and reproducible build instructions: https://github.com/victoralvelais/navidrome-hyperstream/tree/main/apps/client/packages/mornye_host
+Hyperstream adapter and reproducible build instructions: https://github.com/victoralvelais/navidrome-hyperstream/tree/main/apps/client/packages/external_host
 The native runtime is dynamically linked. You may replace/rebuild it; the Hyperstream source is available for relinking and sideloading.
 The remainder of this file contains notices for the pinned native dependencies.
 

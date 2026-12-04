@@ -1,7 +1,7 @@
 """Collect licenses from the locked Cargo graph, without recording local paths.
 
 Run cargo metadata --locked --format-version 1 in the host's rust directory,
-redirect its output into .tools/mornye-cargo-metadata.json, then run this script.
+redirect its output into .tools/external-cargo-metadata.json, then run this script.
 """
 import json
 import re
@@ -12,13 +12,13 @@ REVISION = '45df9860661e9c4e731ef26a60c44b2b5d8cf125'
 
 
 def generate():
-    metadata = json.loads((ROOT / '.tools/mornye-cargo-metadata.json').read_text(encoding='utf-8-sig'))
+    metadata = json.loads((ROOT / '.tools/external-cargo-metadata.json').read_text(encoding='utf-8-sig'))
     parts = [
         'Hyperstream native music extension runtime\n'
         'Includes Mornye core, network, providers and extensions (LGPL-3.0-only).\n'
         f'Corresponding source: https://github.com/mornyeapp/Mornye/tree/{REVISION}\n'
         'Hyperstream adapter and reproducible build instructions: '
-        'https://github.com/victoralvelais/navidrome-hyperstream/tree/main/apps/client/packages/mornye_host\n'
+        'https://github.com/victoralvelais/navidrome-hyperstream/tree/main/apps/client/packages/external_host\n'
         'The native runtime is dynamically linked. You may replace/rebuild it; '
         'the Hyperstream source is available for relinking and sideloading.\n'
         'The remainder of this file contains notices for the pinned native dependencies.\n'
@@ -52,7 +52,7 @@ def generate():
         count += 1
     output = '\n\n'.join(parts)
     output = '\n'.join(line.expandtabs(4).rstrip() for line in output.splitlines()) + '\n'
-    (ROOT / 'apps/client/assets/licenses/MORNYE-NOTICES.txt').write_bytes(output.encode('utf-8'))
+    (ROOT / 'apps/client/assets/licenses/EXTERNAL-NOTICES.txt').write_bytes(output.encode('utf-8'))
     print(f'Collected notices for {count} native dependencies.')
 
 

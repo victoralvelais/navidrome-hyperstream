@@ -8,7 +8,7 @@ import 'package:hyperstream_client/features/search/external_music_page.dart';
 import 'package:hyperstream_client/features/search/library_search.dart';
 import 'package:hyperstream_client/models/library.dart';
 import 'package:hyperstream_client/models/source_reference.dart';
-import 'package:hyperstream_client/services/mornye_sources.dart';
+import 'package:hyperstream_client/services/external_sources.dart';
 import 'package:hyperstream_client/services/music_provider.dart';
 import 'package:hyperstream_client/services/music_sources.dart';
 import 'package:hyperstream_client/services/navidrome_client.dart';
@@ -21,6 +21,8 @@ const _nextUrl = 'https://tidal.com/browse/track/456';
 const _playlistUrl =
     'https://tidal.com/browse/playlist/211f25df-dcd1-4e82-bc31-79407d04f8dd';
 const _spotifyUrl = 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC';
+const _spotifyPlaylistUrl =
+    'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M';
 final _play = find.byKey(const ValueKey('music-link-play'));
 
 Map<String, Object> _song(String id, String name, {bool available = true}) => {
@@ -285,6 +287,119 @@ void main() {
     expect(fixture.player.playCalls, 1);
     expect(find.text('New song'), findsOneWidget);
   });
+
+  testWidgets('a Spotify playlist row replaces a pending Qobuz retry', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(800, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final fixture = await _Fixture.open(tester);
+    fixture.catalog.audioProvider = 'qobuz-web';
+    fixture.catalog.respond = (_, _) async => {
+      'name': 'Spotify playlist',
+      'total_tracks': 2,
+      'tracks': [_song('first', 'First song'), _song('second', 'Second song')],
+    };
+    const failed = 'Qobuz could not provide this recording.';
+    const stale = 'Late Qobuz failure for the first song.';
+    final pendingRetry = Completer<void>();
+    final cancelled = Completer<void>();
+    var attempts = 0;
+    fixture.sources.prepare = (track, abort) async {
+      if (track.trackId != 'first') return;
+      switch (++attempts) {
+        case 1:
+          throw const SourceException(failed, retryable: false);
+        case 2:
+          unawaited(abort.then((_) => cancelled.complete()));
+          await pendingRetry.future;
+      }
+    };
+
+    await fixture.enter(_spotifyPlaylistUrl);
+    await tester.tap(_play);
+    await tester.pumpAndSettle();
+    expect(find.text(failed), findsOneWidget);
+    expect(tester.widget<FilledButton>(_play).onPressed, isNotNull);
+    expect(fixture.playback.queue.value.single.id, 'prior');
+
+    await tester.tap(_play);
+    await tester.pump();
+    expect(find.text('Starting…'), findsOneWidget);
+    final nextRow = find.byKey(const ValueKey('music-link-song-1'));
+    await tester.tap(nextRow);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(cancelled.isCompleted, isTrue);
+    expect(pendingRetry.isCompleted, isFalse);
+    expect(fixture.sources.preflightCalls, ['first', 'first', 'second']);
+    expect(fixture.playback.mediaItem.value?.title, 'Second song');
+    expect(fixture.player.playCalls, 2);
+    expect(find.text('Starting…'), findsNothing);
+    expect(find.text(failed), findsNothing);
+
+    pendingRetry.completeError(const SourceException(stale, retryable: false));
+    await tester.pumpAndSettle();
+    expect(find.text(stale), findsNothing);
+    expect(fixture.playback.mediaItem.value?.title, 'Second song');
+
+    await tester.tap(_play);
+    await tester.pumpAndSettle();
+    expect(fixture.sources.preflightCalls, [
+      'first',
+      'first',
+      'second',
+      'first',
+    ]);
+    expect(fixture.playback.mediaItem.value?.title, 'First song');
+    expect(fixture.player.playCalls, 3);
+    await fixture.playback.pause();
+  });
+
+  testWidgets('a new Spotify row supersedes an earlier native startup', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(800, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final fixture = await _Fixture.open(tester);
+    fixture.catalog.audioProvider = 'qobuz-web';
+    fixture.catalog.respond = (_, _) async => {
+      'name': 'Spotify playlist',
+      'total_tracks': 2,
+      'tracks': [_song('first', 'First song'), _song('second', 'Second song')],
+    };
+    final firstNativeLoad = Completer<void>();
+    final secondPreflight = Completer<void>();
+    fixture.player.loadGate = firstNativeLoad;
+    fixture.sources.prepare = (track, _) async {
+      if (track.trackId == 'second') await secondPreflight.future;
+    };
+    await fixture.enter(_spotifyPlaylistUrl);
+    await tester.tap(_play);
+    await tester.pump();
+    expect(fixture.player.loaded, hasLength(2));
+    expect(fixture.player.playCalls, 1);
+
+    await tester.tap(find.byKey(const ValueKey('music-link-song-1')));
+    await tester.pump();
+    expect(fixture.sources.preflightCalls, ['first', 'second']);
+    firstNativeLoad.complete();
+    await tester.pump();
+    expect(fixture.player.playCalls, 1);
+    expect(fixture.player.playing, isFalse);
+
+    fixture.player.loadGate = null;
+    secondPreflight.complete();
+    await tester.pumpAndSettle();
+    expect(fixture.playback.mediaItem.value?.title, 'Second song');
+    expect(fixture.player.playCalls, 2);
+    expect(fixture.playback.error.value, isNull);
+    await fixture.playback.pause();
+  });
 }
 
 class _Fixture {
@@ -379,7 +494,7 @@ class _Fixture {
 class _Catalog extends MornyeSources {
   _Catalog() {
     extensions = [
-      for (final id in ['tidal-web', 'soundcloud', 'spotify-web'])
+      for (final id in ['tidal-web', 'soundcloud', 'spotify-web', 'qobuz-web'])
         MornyeExtension({
           'id': id,
           'display_name': id,

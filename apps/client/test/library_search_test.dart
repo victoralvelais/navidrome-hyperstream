@@ -10,7 +10,7 @@ import 'package:hyperstream_client/app_theme.dart';
 import 'package:hyperstream_client/features/search/library_search.dart';
 import 'package:hyperstream_client/features/search/online_search_toggle.dart';
 import 'package:hyperstream_client/models/library.dart';
-import 'package:hyperstream_client/services/mornye_sources.dart';
+import 'package:hyperstream_client/services/external_sources.dart';
 import 'package:hyperstream_client/services/music_provider.dart';
 import 'package:hyperstream_client/services/navidrome_client.dart';
 import 'package:hyperstream_client/services/music_sources.dart';

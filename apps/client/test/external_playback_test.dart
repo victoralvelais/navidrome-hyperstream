@@ -8,7 +8,7 @@ import 'package:http/testing.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:hyperstream_client/models/library.dart';
 import 'package:hyperstream_client/models/source_reference.dart';
-import 'package:hyperstream_client/services/mornye_sources.dart';
+import 'package:hyperstream_client/services/external_sources.dart';
 import 'package:hyperstream_client/services/navidrome_client.dart';
 import 'package:hyperstream_client/services/playback_service.dart';
 import 'package:hyperstream_client/services/playback_store.dart';
@@ -140,6 +140,51 @@ void main() {
     expect(player.playCalls, 1);
     await playback.pause();
   });
+
+  for (final recovering in [false, true]) {
+    testWidgets(
+      'new selection cancels ${recovering ? 'in-flight' : 'scheduled'} recovery before preflight finishes',
+      (tester) async {
+        final client = NavidromeClient(
+          serverUrl: 'https://library.example',
+          username: 'test',
+          password: 'test',
+        );
+        final firstLoad = Completer<Duration?>();
+        final retry = Completer<Duration?>();
+        final player = _DelayedLoadsPlayer([
+          firstLoad.future,
+          if (recovering) retry.future,
+        ]);
+        final playback = stalledPlayback(tester, client, player);
+        final original = playback.playAlbum(client, [externalSong], 0);
+        await tester.pump();
+        firstLoad.completeError(PlayerException(1, 'original Qobuz error', 0));
+        await tester.pump();
+        await original;
+        expect(playback.reconnecting, isTrue);
+        if (recovering) {
+          await tester.pump(const Duration(seconds: 2));
+          expect(player.delayedLoads, 2);
+        }
+
+        playback.cancelPendingRecovery();
+        if (recovering) {
+          retry.completeError(PlayerException(1, 'late Qobuz error', 0));
+        }
+        await tester.pump(const Duration(seconds: 30));
+        expect(playback.reconnecting, isFalse);
+        expect(player.loaded, isEmpty);
+        expect(player.playCalls, 0);
+
+        await playback.playAlbum(client, [librarySong], 0);
+        expect(playback.mediaItem.value?.id, librarySong.id);
+        expect(playback.error.value, isNull);
+        expect(player.playCalls, 1);
+        await playback.pause();
+      },
+    );
+  }
 
   for (final failureBelongsToSelection in [true, false]) {
     testWidgets(

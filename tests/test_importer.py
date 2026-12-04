@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from hyperstream.importer import Importer, ImportFailure, audio, covers, digest, probe, tags
-from hyperstream.mornye_hook import on_track
+from hyperstream.external_hook import on_track
 
 
 class ImportTests(unittest.TestCase):
@@ -144,7 +144,7 @@ class ImportTests(unittest.TestCase):
             self.importer.enqueue(self.fixture, "outside")
         self.assertTrue(self.fixture.exists())
 
-    def test_mornye_hook_queues_only_successful_completions(self):
+    def test_external_hook_queues_only_successful_completions(self):
         metadata = SimpleNamespace(id="recording-1")
         result = SimpleNamespace(success=False, file_path=str(self.source), provider="fixture")
         with patch.dict(os.environ, {"HYPERSTREAM_ROOT": self.workspace.name}):

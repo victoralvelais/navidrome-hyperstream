@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:mornye_host/mornye_host.dart';
+import 'package:external_host/external_host.dart';
 
 Future<void> main() async {
   final root = await Directory.systemTemp.createTemp(

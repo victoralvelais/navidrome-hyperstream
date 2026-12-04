@@ -15,4 +15,4 @@ releases/
 *.mobileprovision
 
 # Native extension adapter build output (Cargo.lock is tracked).
-**/mornye_host/rust/target/
+**/external_host/rust/target/

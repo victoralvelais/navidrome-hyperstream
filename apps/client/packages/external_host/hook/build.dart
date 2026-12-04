@@ -10,8 +10,8 @@ void main(List<String> args) async {
     final (target, artifact, bundled) = switch (code.targetOS) {
       OS.windows => (
         'x86_64-pc-windows-msvc',
-        'hyperstream_mornye.dll',
-        'hyperstream_mornye.dll',
+        'hyperstream_external.dll',
+        'hyperstream_external.dll',
       ),
       OS.iOS => (
         code.iOS.targetSdk == IOSSdk.iPhoneSimulator
@@ -19,15 +19,15 @@ void main(List<String> args) async {
                   ? 'aarch64-apple-ios-sim'
                   : 'x86_64-apple-ios'
             : 'aarch64-apple-ios',
-        'libhyperstream_mornye.dylib',
-        'libhyperstream_mornye.dylib',
+        'libhyperstream_external.dylib',
+        'libhyperstream_external.dylib',
       ),
       OS.macOS => (
         code.targetArchitecture == Architecture.arm64
             ? 'aarch64-apple-darwin'
             : 'x86_64-apple-darwin',
-        'libhyperstream_mornye.dylib',
-        'libhyperstream_mornye.dylib',
+        'libhyperstream_external.dylib',
+        'libhyperstream_external.dylib',
       ),
       _ => throw UnsupportedError('Mornye host supports iOS and Windows.'),
     };
@@ -83,7 +83,7 @@ void main(List<String> args) async {
     output.assets.code.add(
       CodeAsset(
         package: input.packageName,
-        name: 'mornye_host',
+        name: 'external_host',
         linkMode: DynamicLoadingBundled(),
         file: file.uri,
       ),

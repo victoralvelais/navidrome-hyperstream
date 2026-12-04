@@ -59,7 +59,7 @@ jobs:
         run: |
           rustup toolchain install 1.99.0 --profile minimal
           rustup target add --toolchain 1.99.0 aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
-          cargo +1.99.0 test --locked --manifest-path packages/mornye_host/rust/Cargo.toml
+          cargo +1.99.0 test --locked --manifest-path packages/external_host/rust/Cargo.toml
 
       - name: Restore locked dependencies
         run: flutter pub get --enforce-lockfile
@@ -213,11 +213,11 @@ jobs:
       - name: Set up the pinned extension runtime compiler
         run: |
           rustup toolchain install 1.99.0 --profile minimal
-          cargo +1.99.0 test --locked --manifest-path packages/mornye_host/rust/Cargo.toml
+          cargo +1.99.0 test --locked --manifest-path packages/external_host/rust/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Compile before the short SMB/native-test timeouts start. The build
           # hook reuses this target directory for the packaged DLL.
-          cargo +1.99.0 build --release --locked --target x86_64-pc-windows-msvc --manifest-path packages/mornye_host/rust/Cargo.toml
+          cargo +1.99.0 build --release --locked --target x86_64-pc-windows-msvc --manifest-path packages/external_host/rust/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Restore locked dependencies
@@ -248,7 +248,7 @@ jobs:
 
       - name: Verify packaged extension runtime
         timeout-minutes: 8
-        run: flutter test integration_test/mornye_host_test.dart -d windows --no-pub
+        run: flutter test integration_test/external_host_test.dart -d windows --no-pub
 
       - name: Build Windows release
         run: |

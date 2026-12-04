@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:hyperstream_client/widgets/app_icon.dart';
 
 import '../../models/library.dart';
-import '../../services/mornye_provider.dart';
+import '../../services/external_provider.dart';
 import '../../services/music_link.dart';
 import '../../services/music_provider.dart';
 import '../../services/music_sources.dart';
@@ -58,7 +58,10 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
   /// The pending Play request; editing, reloading or leaving cancels it.
   int _playRequest = 0;
   Completer<void>? _playAbort;
-  bool _starting = false;
+  Future<void>? _nativeLoad;
+  int? _startingIndex;
+  String? _playError;
+  bool _showPlaySettings = false;
   bool _needsSource = false;
   String? _error;
   Track? _track;
@@ -115,10 +118,16 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
 
   void _cancelPlay() {
     ++_playRequest;
+    final load = _nativeLoad;
+    _nativeLoad = null;
+    if (load != null) {
+      widget.playback.cancelPendingRecovery(supersededLoad: load);
+    }
     final abort = _playAbort;
     if (abort != null && !abort.isCompleted) abort.complete();
     _playAbort = null;
-    _starting = false;
+    _startingIndex = null;
+    _playError = null;
   }
 
   @override
@@ -257,17 +266,21 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
     }
     final playable = tracks.where(_available).toList();
     final start = tracks.take(index).where(_available).length;
+    _cancelPlay();
     final blocker = _playBlocker(playable);
     if (blocker != null) {
-      _notify(blocker, settings: true);
+      setState(() {
+        _playError = blocker;
+        _showPlaySettings = true;
+      });
       return;
     }
-    _cancelPlay();
+    widget.playback.cancelPendingRecovery();
     final request = _playRequest;
     final abort = _playAbort = Completer<void>();
     bool isCurrent() =>
         mounted && request == _playRequest && !abort.isCompleted;
-    setState(() => _starting = true);
+    setState(() => _startingIndex = index);
     try {
       // Resolve the chosen song (including Spotify's audio match) before the
       // queue changes, so a failure leaves current playback untouched. The
@@ -275,38 +288,31 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
       final selected = playable[start].source!;
       Future<void> check() => sources
           .preflightPlayback(selected, abort.future)
-          .timeout(const Duration(minutes: 2));
+          .timeout(widget.timeout);
       await (sources.extensions == null
           ? check()
           : sources.extensions!.withVerification(check, isCurrent: isCurrent));
       if (!isCurrent()) return;
-      await widget.playback.playAlbum(widget.client, playable, start);
+      final load = widget.playback.playAlbum(widget.client, playable, start);
+      _nativeLoad = load;
+      await load;
     } on Object catch (failure) {
       if (!isCurrent()) return;
-      _notify(switch (failure) {
+      _playError = switch (failure) {
         SourceException(:final message) => message,
         TimeoutException() =>
           '$_providerName took too long to start this song. Try again.',
         _ => 'Playback couldn’t start. Try again.',
-      });
+      };
+      _showPlaySettings = _link?.providerId == 'spotify-web';
+      if (!abort.isCompleted) abort.complete();
     } finally {
       if (mounted && request == _playRequest) {
         _playAbort = null;
-        setState(() => _starting = false);
+        _nativeLoad = null;
+        setState(() => _startingIndex = null);
       }
     }
-  }
-
-  void _notify(String message, {bool settings = false}) {
-    if (!mounted) return;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(
-        content: Text(message),
-        action: settings
-            ? SnackBarAction(label: 'Music sources', onPressed: _settings)
-            : null,
-      ),
-    );
   }
 
   Future<void> _settings() => Navigator.push(
@@ -419,7 +425,7 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
                   children: [
                     FilledButton.icon(
                       key: const ValueKey('music-link-play'),
-                      onPressed: !playable || _busy || _starting
+                      onPressed: !playable || _busy || _startingIndex != null
                           ? null
                           : track != null
                           ? () => _play([track])
@@ -427,13 +433,15 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
                           // their own positions and repeats stay queued.
                           : () =>
                                 _play(_tracks, _tracks.indexWhere(_available)),
-                      icon: _starting
+                      icon: _startingIndex != null
                           ? const SizedBox.square(
                               dimension: 18,
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
                           : const AppIcon(Icons.play_arrow_rounded),
-                      label: Text(_starting ? 'Starting…' : 'Play'),
+                      label: Text(
+                        _startingIndex != null ? 'Starting…' : 'Play',
+                      ),
                     ),
                     if (track != null || _tracks.isNotEmpty)
                       SourceDownloadButton(
@@ -467,11 +475,18 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
       enabled: available,
       leading: SizedBox(
         width: 32,
-        child: Text(
-          '${index + 1}',
-          textAlign: TextAlign.center,
-          style: Theme.of(context).textTheme.bodyMedium,
-        ),
+        child: _startingIndex == index
+            ? const Center(
+                child: SizedBox.square(
+                  dimension: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              )
+            : Text(
+                '${index + 1}',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
       ),
       title: Text(song.title, maxLines: 1, overflow: TextOverflow.ellipsis),
       subtitle: Text(
@@ -496,6 +511,21 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
       ),
     ],
     if (_track != null || _collection != null) _identity(context),
+    if (_playError case final message?)
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Semantics(liveRegion: true, child: Text(message)),
+            if (_showPlaySettings)
+              TextButton(
+                onPressed: _settings,
+                child: const Text('Music sources'),
+              ),
+          ],
+        ),
+      ),
     if (_error != null)
       Padding(
         padding: const EdgeInsets.fromLTRB(24, 12, 24, 12),

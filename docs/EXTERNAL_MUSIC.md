@@ -5,7 +5,10 @@
 1. Open Home > Music sources. Install Spotify Web for catalog search and either
    Tidal, Qobuz, YouTube Music or SoundCloud for audio, or use those sources directly for both. Packages are
    downloaded from pinned Mornye registry locations and checksum-verified.
-2. Choose the audio source for Spotify. When search, playback or an import needs
+2. Choose your preferred audio source for Spotify. Playback tries it first.
+   If it cannot supply a recording, playback can check the other enabled audio
+   sources for that song. Each song starts with your preferred source, and
+   imports continue to use that source. When search, playback or an import needs
    verification, its browser opens directly over the current screen. All-source
    searches instead show a Verify action for each affected source, so successful
    results remain usable without opening several verification flows. Complete
@@ -71,7 +74,7 @@ request deadline. Pasted collections retain the source's order when opened.
 Each result has a small source badge on its artwork, with the source name in its
 tooltip/accessibility label. Spotify, SoundCloud, YouTube and Tidal use bundled
 brand glyphs; Qobuz and Monochrome use letter marks. The badge identifies the
-catalog result: Spotify audio still resolves through the chosen audio provider.
+catalog result. For Spotify, Now Playing identifies the source supplying audio.
 Playback and Send to folder retain the selected result's source identity.
 Duplicates within one provider are removed; copies across providers, remixes and
 different uploads remain separate so you can choose the version you want.
@@ -237,7 +240,7 @@ extension. Its file grant covers one private staging directory; Hyperstream
 alone publishes the validated MP3 to SMB.
 
 Build details, source revisions, licensing and replacement instructions:
-[native host](../apps/client/packages/mornye_host/UPSTREAM.md).
+[native host](../apps/client/packages/external_host/UPSTREAM.md).
 
 Live checks returned Spotify, Tidal and YouTube metadata, resolved a direct
 YouTube M4A URL, and reached Qobuz's verification requirement.

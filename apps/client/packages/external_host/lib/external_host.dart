@@ -5,14 +5,14 @@ import 'dart:isolate';
 import 'package:ffi/ffi.dart';
 
 @Native<Pointer<Utf8> Function(Pointer<Utf8>)>(
-  symbol: 'hyperstream_mornye_call',
-  assetId: 'package:mornye_host/mornye_host',
+  symbol: 'hyperstream_external_call',
+  assetId: 'package:external_host/external_host',
 )
 external Pointer<Utf8> _call(Pointer<Utf8> request);
 
 @Native<Void Function(Pointer<Utf8>)>(
-  symbol: 'hyperstream_mornye_free',
-  assetId: 'package:mornye_host/mornye_host',
+  symbol: 'hyperstream_external_free',
+  assetId: 'package:external_host/external_host',
 )
 external void _free(Pointer<Utf8> response);
 

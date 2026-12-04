@@ -7,7 +7,7 @@ import 'package:hyperstream_client/features/connect/connection_screen.dart';
 import 'package:hyperstream_client/main.dart';
 import 'package:hyperstream_client/services/account_session.dart';
 import 'package:hyperstream_client/services/account_store.dart';
-import 'package:hyperstream_client/services/mornye_sources.dart';
+import 'package:hyperstream_client/services/external_sources.dart';
 import 'package:hyperstream_client/services/remote_transfer_background.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:path_provider/path_provider.dart';

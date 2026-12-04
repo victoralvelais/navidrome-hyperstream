@@ -4,10 +4,10 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:hyperstream_client/services/mornye_sources.dart';
+import 'package:hyperstream_client/services/external_sources.dart';
 import 'package:hyperstream_client/services/music_provider.dart';
 import 'package:hyperstream_client/services/playback_diagnostics.dart';
-import 'package:mornye_host/mornye_host.dart';
+import 'package:external_host/external_host.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();

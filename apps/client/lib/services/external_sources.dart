@@ -11,7 +11,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_web_auth_2/flutter_web_auth_2.dart';
 import 'package:http/http.dart' as http;
-import 'package:mornye_host/mornye_host.dart';
+import 'package:external_host/external_host.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'account_store.dart';
@@ -307,6 +307,29 @@ class MornyeSources extends ChangeNotifier {
     }
     try {
       final result = await _native({...request, 'request_id': requestId});
+      // Availability lookups can report access or cancellation as a reason on
+      // a successful host call. Preserve that decision for Spotify fallback.
+      if (request['method'] == 'checkAvailability' &&
+          result is Map &&
+          result['success'] != false &&
+          result['needs_verification'] != true &&
+          result['available'] == false) {
+        final detail = result['reason'] is String
+            ? result['reason'] as String
+            : '';
+        final facts = PlaybackFailureFacts.read(detail);
+        if ((!facts.reasons.contains('unclassified-error') &&
+                !facts.allowsAudioFallback) ||
+            result['skip_fallback'] == true) {
+          record(PlaybackOutcome.failed, detail);
+          await _checkVerification(providerId);
+          throw SourceException(
+            _providerFailure(providerId, detail),
+            retryable: false,
+            facts: result['skip_fallback'] == true ? null : facts,
+          );
+        }
+      }
       if (result is Map &&
           (result['success'] == false ||
               result['needs_verification'] == true)) {
@@ -331,9 +354,10 @@ class MornyeSources extends ChangeNotifier {
         await _checkVerification(request['id'] as String?);
         if (request['id'] == 'soundcloud' &&
             result['error_code'] == 'track_unavailable') {
-          throw const SourceException(
+          throw SourceException(
             'This SoundCloud upload does not offer a full playable stream. Try another upload.',
             retryable: false,
+            facts: PlaybackFailureFacts.read(detail),
           );
         }
         throw _providerException(providerId, detail);
