@@ -23,6 +23,7 @@ from tools.release_artifacts import (
 )
 
 WORKFLOW = 'ios-sideload.yml'
+RELEASE_BRANCH = 'main'
 PREFIXES = {'ios': 'hyperstream-ios-unsigned', 'windows': 'hyperstream-windows-x64'}
 
 
@@ -141,6 +142,10 @@ def validate_run(run):
         raise ReleaseError('Both platform jobs must finish successfully before collecting a release.')
 
 
+def official_run(run):
+    return run.get('head_branch') == RELEASE_BRANCH and run.get('event') == 'workflow_dispatch'
+
+
 def unpack_artifact(archive_path, platform, run, repository, destination):
     with zipfile.ZipFile(archive_path) as archive:
         checked_members(archive)
@@ -230,10 +235,13 @@ def publish_pair(ios_archive, windows_archive, run, repository, release_root):
                     raise ReleaseError('An existing release file has changed; it was not overwritten.')
         else:
             result.rename(destination)
+        if not official_run(run):
+            return destination, metadata
         latest = release_root / 'latest.json'
         previous = json.loads(latest.read_text(encoding='utf-8')) if latest.exists() else {}
-        if (run['run_number'], run['run_attempt']) >= (previous.get('run_number', 0), previous.get('run_attempt', 0)):
-            atomic_json(latest, {**metadata, 'directory': tag})
+        previous_attempt = (previous.get('run_number', 0), previous.get('run_attempt', 0))
+        if (run['run_number'], run['run_attempt']) >= previous_attempt:
+            atomic_json(latest, {**metadata, 'directory': tag, 'branch': RELEASE_BRANCH})
         return destination, metadata
 
 
@@ -254,17 +262,18 @@ def wait_for_run(api, run_id, timeout):
 
 
 def build(api, ref, timeout):
+    if ref not in (None, RELEASE_BRANCH) or git('branch', '--show-current') != RELEASE_BRANCH:
+        raise ReleaseError(f'Official releases must be built from the {RELEASE_BRANCH} branch.')
     if git('status', '--porcelain'):
         raise ReleaseError('Commit and push your changes before building a versioned release.')
-    ref = ref or git('symbolic-ref', '--short', 'HEAD')
     commit = git('rev-parse', 'HEAD')
-    remote = api.request('/commits/' + urllib.parse.quote(ref, safe=''))
-    if remote['sha'] != commit:
+    remote = api.request(f'/git/ref/heads/{RELEASE_BRANCH}')
+    if remote['object']['sha'] != commit:
         raise ReleaseError('The selected GitHub ref does not match local HEAD. Push your commit first.')
     request_id = uuid.uuid4().hex[:12]
     details = api.request(f'/actions/workflows/{WORKFLOW}/dispatches', {
-        'ref': ref, 'return_run_details': True,
-        'inputs': {'check_simulator': False, 'request_id': request_id},
+        'ref': RELEASE_BRANCH, 'return_run_details': True,
+        'inputs': {'check_simulator': False, 'request_id': request_id, 'expected_sha': commit},
     })
     run_id = details.get('workflow_run_id')
     # Older API responses can still be empty. Correlate by our unique run title,
@@ -273,7 +282,7 @@ def build(api, ref, timeout):
         if run_id:
             break
         time.sleep(5)
-        runs = api.request(f'/actions/workflows/{WORKFLOW}/runs?event=workflow_dispatch&per_page=30')['workflow_runs']
+        runs = api.request(f'/actions/workflows/{WORKFLOW}/runs?branch={RELEASE_BRANCH}&event=workflow_dispatch&per_page=30')['workflow_runs']
         matches = [r for r in runs if r['display_title'].endswith(request_id) and r['head_sha'] == commit]
         if len(matches) == 1:
             run_id = matches[0]['id']
@@ -282,7 +291,7 @@ def build(api, ref, timeout):
     print(f'{api.base.replace("api.github.com/repos", "github.com")}/actions/runs/{run_id}', flush=True)
     print(f'Resume downloads with: python tools/release.py fetch --run-id {run_id}', flush=True)
     run = wait_for_run(api, run_id, timeout)
-    if run['head_sha'] != commit:
+    if not official_run(run) or run['head_sha'] != commit:
         raise ReleaseError('The branch changed during dispatch. This run is not the requested commit.')
     return run
 
@@ -291,7 +300,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     build_parser = sub.add_parser('build', help='Build both platforms in Actions, wait, and download.')
-    build_parser.add_argument('--ref', help='Pushed branch/tag matching local HEAD; defaults to current branch.')
+    build_parser.add_argument('--ref', choices=[RELEASE_BRANCH], help='Official release branch.')
     build_parser.add_argument('--timeout', type=int, default=50, help='Maximum wait in minutes.')
     fetch_parser = sub.add_parser('fetch', help='Download an existing successful release without rebuilding.')
     selection = fetch_parser.add_mutually_exclusive_group(required=True)
@@ -302,12 +311,14 @@ def main():
     api = GitHub(repository, github_token(repository))
     if args.command == 'build':
         run = build(api, args.ref, args.timeout)
-    elif args.run_id:
+    elif args.run_id is not None:
         run = wait_for_run(api, args.run_id, 50)
     else:
-        runs = api.request(f'/actions/workflows/{WORKFLOW}/runs?status=success&per_page=30')['workflow_runs']
+        runs = api.request(f'/actions/workflows/{WORKFLOW}/runs?branch={RELEASE_BRANCH}&event=workflow_dispatch&status=success&per_page=30')['workflow_runs']
         run = None
         for candidate in runs:
+            if not official_run(candidate):
+                continue
             try:
                 artifacts_for(api, candidate)
             except ReleaseError:

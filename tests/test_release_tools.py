@@ -1,18 +1,21 @@
+import contextlib
 import json
 import io
 import hashlib
 from pathlib import Path
 import plistlib
+import shutil
 import stat
 import struct
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import urllib.error
+import urllib.parse
 from types import SimpleNamespace
 import zipfile
 
-from tools.release import GitHub, artifacts_for, publish_pair, repository_from_remote
+from tools.release import GitHub, artifacts_for, build, main, publish_pair, repository_from_remote
 from tools.release_artifacts import PACKAGES, ReleaseError, checked_members, sha256, release_version, source_version, verify_ipa
 
 
@@ -56,6 +59,7 @@ class ReleaseToolsTests(unittest.TestCase):
         self.run = {'id': 123, 'run_number': 7, 'run_attempt': 1, 'head_sha': 'a' * 40,
                     'html_url': 'https://github.com/owner/repo/actions/runs/123',
                     'status': 'completed', 'conclusion': 'success',
+                    'head_branch': 'main', 'event': 'workflow_dispatch',
                     'path': '.github/workflows/ios-sideload.yml'}
 
     def artifact(self, platform, *, version='0.1.0', commit=None, checksum=None, bad_windows_path=None, schema=2, file_version=None):
@@ -152,11 +156,25 @@ class ReleaseToolsTests(unittest.TestCase):
     def test_older_fetch_does_not_move_latest_backwards(self):
         self.publish()
         pointer = self.root / 'releases/latest.json'
-        newer = {'run_number': 8, 'run_attempt': 1, 'directory': 'newer'}
-        pointer.write_text(json.dumps(newer))
-        publish_pair(self.root / 'ios-artifact.zip', self.root / 'windows-artifact.zip',
-                     self.run, 'owner/repo', self.root / 'releases')
-        self.assertEqual(json.loads(pointer.read_text()), newer)
+        for branch in ({}, {'branch': 'main'}):
+            with self.subTest(branch=branch):
+                newer = {'run_number': 8, 'run_attempt': 1, 'directory': 'newer', **branch}
+                pointer.write_text(json.dumps(newer))
+                publish_pair(self.root / 'ios-artifact.zip', self.root / 'windows-artifact.zip',
+                             self.run, 'owner/repo', self.root / 'releases')
+                self.assertEqual(json.loads(pointer.read_text()), newer)
+
+    def test_official_fetch_migrates_a_pre_policy_latest_pointer(self):
+        self.publish()
+        pointer = self.root / 'releases/latest.json'
+        for run_number in (6, 7):
+            with self.subTest(run_number=run_number):
+                pointer.write_text(json.dumps({'run_number': run_number, 'run_attempt': 1, 'directory': 'legacy'}))
+                publish_pair(self.root / 'ios-artifact.zip', self.root / 'windows-artifact.zip',
+                             self.run, 'owner/repo', self.root / 'releases')
+                latest = json.loads(pointer.read_text())
+                self.assertEqual(latest['run_id'], self.run['id'])
+                self.assertEqual(latest['branch'], 'main')
 
     def test_unsafe_zip_members_and_windows_path_collisions_are_rejected(self):
         for names in [['../escape'], ['/absolute'], ['C:/escape'], ['folder\\escape'],
@@ -226,6 +244,101 @@ class ReleaseToolsTests(unittest.TestCase):
         with self.assertRaises(ReleaseError):
             api.request('/actions/workflows/ios-sideload.yml/dispatches', {'ref': 'main'})
         self.assertEqual(len(calls), 1)
+
+    def test_build_rejects_local_feature_branch_even_with_explicit_main(self):
+        api = Mock()
+        for ref in (None, 'main'):
+            with self.subTest(ref=ref), patch('tools.release.git', side_effect=self.local_git):
+                self.local_branch = 'feature'
+                with self.assertRaisesRegex(ReleaseError, 'main'):
+                    build(api, ref, 50)
+        api.request.assert_not_called()
+
+    def test_build_rejects_non_main_explicit_ref_before_dispatch(self):
+        api = Mock()
+        with patch('tools.release.git', side_effect=self.local_git):
+            for ref in ('feature', 'v0.1.0'):
+                with self.subTest(ref=ref), self.assertRaisesRegex(ReleaseError, 'main'):
+                    build(api, ref, 50)
+        api.request.assert_not_called()
+
+    def local_git(self, *args):
+        return {
+            ('status', '--porcelain'): '',
+            ('branch', '--show-current'): getattr(self, 'local_branch', 'main'),
+            ('rev-parse', 'HEAD'): 'a' * 40,
+            ('remote', 'get-url', 'origin'): 'https://github.com/owner/repo.git',
+        }[args]
+
+    def test_build_rejects_remote_commit_mismatch_before_dispatch(self):
+        api = Mock()
+        api.request.return_value = {'object': {'sha': 'b' * 40}}
+        with patch('tools.release.git', side_effect=self.local_git):
+            with self.assertRaisesRegex(ReleaseError, 'SHA|HEAD|commit'):
+                build(api, 'main', 50)
+        api.request.assert_called_once_with('/git/ref/heads/main')
+
+    def test_build_dispatch_pins_commit_and_rejects_mismatched_run(self):
+        api = Mock(base='https://api.github.com/repos/owner/repo')
+        launched_run = {**self.run, 'head_sha': 'b' * 40}
+        api.request.side_effect = [
+            {'object': {'sha': self.run['head_sha']}},
+            {'workflow_run_id': self.run['id']},
+            launched_run,
+        ]
+        with patch('tools.release.git', side_effect=self.local_git), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ReleaseError, 'SHA|commit'):
+                build(api, None, 50)
+        dispatch_path, payload = api.request.call_args_list[1].args
+        self.assertEqual(dispatch_path, '/actions/workflows/ios-sideload.yml/dispatches')
+        self.assertEqual(payload['ref'], 'main')
+        self.assertEqual(payload['inputs']['expected_sha'], self.run['head_sha'])
+        self.assertEqual(api.request.call_count, 3)
+
+    def fetch(self, argument, *values, schema=2, candidates=None):
+        api = Mock()
+        archives = {1: self.artifact('ios', schema=schema), 2: self.artifact('windows', schema=schema)}
+        def request(path, body=None):
+            self.assertIsNone(body)
+            endpoint, _, query = path.partition('?')
+            if endpoint == '/actions/workflows/ios-sideload.yml/runs':
+                self.assertEqual(urllib.parse.parse_qs(query)['branch'], ['main'])
+                self.assertEqual(urllib.parse.parse_qs(query)['event'], ['workflow_dispatch'])
+                return {'workflow_runs': candidates}
+            if endpoint == '/actions/runs/123':
+                return self.run
+            self.assertEqual(endpoint, '/actions/runs/123/artifacts')
+            return {'artifacts': [
+                {'id': 1, 'name': 'hyperstream-ios-unsigned-7-1', 'expired': False},
+                {'id': 2, 'name': 'hyperstream-windows-x64-7-1', 'expired': False},
+            ]}
+        api.request.side_effect = request
+        api.download.side_effect = lambda artifact, destination: shutil.copyfile(archives[artifact['id']], destination)
+        with patch('tools.release.git', side_effect=self.local_git), \
+                patch('tools.release.github_token', return_value='test-token'), \
+                patch('tools.release.GitHub', return_value=api), patch('tools.release.ROOT', self.root), \
+                patch('sys.argv', ['release.py', 'fetch', argument, *values]), contextlib.redirect_stdout(io.StringIO()):
+            main()
+        self.assertEqual(api.download.call_count, 2)
+
+    def test_latest_skips_feature_and_non_dispatch_runs(self):
+        self.fetch('--latest', candidates=[
+            {**self.run, 'id': 456, 'head_branch': 'feature'},
+            {**self.run, 'id': 789, 'event': 'push'},
+            self.run,
+        ])
+        latest = json.loads((self.root / 'releases/latest.json').read_text())
+        self.assertEqual(latest['run_id'], self.run['id'])
+
+    def test_explicit_legacy_feature_run_can_be_fetched_without_promoting_latest(self):
+        self.publish()
+        latest = self.root / 'releases/latest.json'
+        previous = latest.read_bytes()
+        self.run['head_branch'] = 'feature'
+        self.fetch('--run-id', '123', schema=1)
+        destination = self.root / 'releases/v0.1.0+7-r1'
+        self.assertTrue((destination / 'hyperstream-0.1.0+7-ios-unsigned.ipa').is_file())
+        self.assertEqual(latest.read_bytes(), previous)
 
     def test_download_redirect_does_not_forward_github_credentials(self):
         api = GitHub('owner/repo', 'test-token')

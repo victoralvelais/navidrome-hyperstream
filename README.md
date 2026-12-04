@@ -102,8 +102,9 @@ build/test commands, the file map, and iOS requirements.
 ## Build and collect iPhone, iPad, and Windows releases
 
 The manual [GitHub Actions workflow](.github/workflows/ios-sideload.yml) builds an
-unsigned iOS release on macOS and a Windows x64 release on Windows. From a clean,
-pushed checkout, this command starts both builds, waits, verifies, and downloads:
+unsigned iOS release on macOS and a Windows x64 release on Windows. Integrate
+reviewed changes into `main` first. From a clean checkout matching the pushed
+`main` commit, run the following command to build, verify, and download both packages.
 
 ```powershell
 python tools/release.py build

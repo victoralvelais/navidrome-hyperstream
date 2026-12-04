@@ -6,15 +6,40 @@ and a **Windows x64 release bundle** from the same source commit.
 GitHub supplies macOS and Xcode; your Windows PC handles editing and sideloading.
 No Apple account, signing certificate, or Navidrome credential goes into Actions.
 
-## Build and download automatically
+## Release from main
 
-After committing and pushing changes, run this from the repository root:
+1. Start work from current `main` in a topic branch or Orca worktree. Target
+   `main` for integration. Orca’s **Primary** label identifies a checkout and
+   has no effect on the Git ref used by Actions.
+2. Review and test the changes. Set the intended unused semantic version in
+   `apps/client/pubspec.yaml` before integrating. Review a hotfix the same way.
+   Each published version identifies one source commit.
+3. Give Sol the full SHA on pushed `main`. From a clean `main` checkout whose
+   HEAD matches that SHA, run the command below. The workflow checks the SHA
+   again before starting either platform job.
+4. Sol verifies both artifacts from one run and attempt, including version,
+   commit and checksums. Use the run ID to resume an interrupted download.
+   For a transient CI failure, rerun the jobs for the same SHA. If source
+   changes are needed, integrate the fix into `main` and dispatch its new SHA.
+5. When the verified build is approved for delivery, tag **that exact SHA**
+   with an annotated `vMAJOR.MINOR.PATCH` tag and record the Actions run URL
+   and attempt in the annotation. Push the individual tag as part of the
+   authorized release. Keep published tags immutable. A correction after
+   delivery gets a new version. Sol uses the repository-local delivery setting
+   for the IPA and reports any outstanding device checks.
+
+The last release made on a build branch was 0.70.0 at `731149c`. Its ancestry
+includes the earlier shipped builds. When adopting this policy, bring that
+history into `main` intact. Use a fast-forward when possible. If `main` has
+diverged, review and merge the histories. A squash would discard the ancestry
+that ties the old artifacts to their source. Adoption itself is a tooling
+change and does not require a rebuild or a new app version.
 
 ```powershell
 python tools/release.py build
 ```
 
-The command checks that local HEAD matches the pushed branch, dispatches **Build
+The command checks that local HEAD matches pushed `main`, dispatches **Build
 app releases**, waits for both jobs, downloads their artifacts, and validates their
 commit, versions, checksums, and bundle contents before publishing them locally.
 It does not commit or push source for you. Python 3.11+ and Git are enough on the
@@ -77,6 +102,11 @@ python tools/release.py fetch --latest
 python tools/release.py fetch --run-id 123456789
 ```
 
+The latest lookup selects successful manual builds of `main`. A specific run ID
+can still recover a historical `build/ios-*` pair while its artifacts exist.
+Fetching an off-branch run leaves the official latest pointer alone. Older
+branches carry their own workflow definitions and can still run their old
+packaging logic. Treat those runs as historical or unofficial.
 The run-specific command also waits if that run is still building. Fetch selects
 both platforms from the same run attempt. Older iOS-only workflow runs cannot be
 collected as pairs. Artifact expiry on GitHub does not remove local copies.
@@ -154,8 +184,8 @@ the disposable Python library, environment files, and signing credentials. Keep
 
 1. Open the repository's **Actions** tab.
 2. Select **Build app releases**, then **Run workflow**.
-3. Select the branch and start the run. The workflow must first exist on the
-   default branch for the manual button to appear.
+3. Select `main`, enter the full SHA of the reviewed commit on `main` in
+   **expected_sha**, and start the run.
 4. Follow the job's individual steps. The first run also downloads Flutter and
    dependencies; later runs can reuse the SDK/package cache.
 5. When successful, download `hyperstream-ios-unsigned-RUN-ATTEMPT` under

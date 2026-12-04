@@ -5,6 +5,10 @@ run-name: Release ${{ github.ref_name }} ${{ inputs.request_id }}
 on:
   workflow_dispatch:
     inputs:
+      expected_sha:
+        description: Full commit SHA to release from main
+        type: string
+        required: true
       request_id:
         description: Optional identifier supplied by the local release command
         type: string
@@ -18,11 +22,26 @@ permissions:
   contents: read
 
 concurrency:
-  group: ios-sideload-${{ github.ref }}
+  group: ios-sideload-${{ github.ref }}-${{ inputs.expected_sha == github.sha && 'release' || github.run_id }}
   cancel-in-progress: true
 
 jobs:
+  release-source:
+    name: Verify release branch and commit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the requested main commit
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main || "$EXPECTED_SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::Select main and provide its full commit SHA."
+            exit 1
+          fi
+
   build:
+    needs: release-source
     name: Unsigned iPhone and iPad release
     runs-on: macos-26
     timeout-minutes: 45
@@ -188,6 +207,7 @@ jobs:
           printf '\nSimulator startup check: **%s**.\n' "$SIMULATOR_RESULT" >> "$GITHUB_STEP_SUMMARY"
 
   windows:
+    needs: release-source
     name: Windows x64 release
     # VS 2026 rejects the audio plugin's experimental C++17 coroutines.
     # Keep the VS 2022 toolchain until that native dependency is modernized.
