@@ -10,6 +10,7 @@ import 'package:just_audio/just_audio.dart';
 
 import '../models/library.dart';
 import '../models/source_reference.dart';
+import 'external_provider.dart';
 import 'external_sources.dart';
 import 'music_sources.dart';
 import 'music_provider.dart';
@@ -48,6 +49,7 @@ class PlaybackService extends BaseAudioHandler {
     Future<bool> Function(SourceReference)? verifySource,
     Future<void> Function()? resetSourcePlayback,
     SourceException? Function(SourceReference)? sourceFailure,
+    Future<void> Function(String, SourceReference)? rememberSpotifyMatch,
     ValueListenable<Map<String, SourcePlaybackInfo>>? sourcePlaybackInfo,
     PlaybackDiagnostics? diagnostics,
     AudioPlayer Function()? overlapPlayer,
@@ -63,6 +65,8 @@ class PlaybackService extends BaseAudioHandler {
        _random = random ?? Random() {
     _sourceStreamUri = sourceStreamUri ?? MusicSources.instance.streamUri;
     _sourceFailure = sourceFailure ?? MusicSources.instance.playbackFailure;
+    _rememberSpotifyMatch =
+        rememberSpotifyMatch ?? MornyeSources.instance.rememberSpotifyMatch;
     _verifySource = verifySource ?? MusicSources.instance.verifyPlayback;
     _resetSourcePlayback =
         resetSourcePlayback ?? MusicSources.instance.resetPlayback;
@@ -137,6 +141,8 @@ class PlaybackService extends BaseAudioHandler {
   final PlaybackDiagnostics diagnostics;
   final Duration sourceLoadTimeout;
   late final SourceException? Function(SourceReference) _sourceFailure;
+  late final Future<void> Function(String, SourceReference)
+  _rememberSpotifyMatch;
   late final Uri Function(SourceReference) _sourceStreamUri;
   late final Future<bool> Function(SourceReference) _verifySource;
   late final Future<void> Function() _resetSourcePlayback;
@@ -253,6 +259,32 @@ class PlaybackService extends BaseAudioHandler {
   _RestoredShuffleOrder? _restoredOrder;
   NavidromeClient? _queueClient;
   PlaybackSnapshot? _retrySnapshot;
+
+  SpotifyMatchChoiceRequired? get recordingChoice {
+    final snapshot = _retrySnapshot;
+    if (_disposed || error.value == null || snapshot == null) return null;
+    final source = snapshot.tracks[snapshot.index].source;
+    if (source == null) return null;
+    final failure = _sourceFailure(source);
+    return failure is SpotifyMatchChoiceRequired &&
+            failure.track.identity == source.identity &&
+            error.value == failure.message
+        ? failure
+        : null;
+  }
+
+  Future<void> playRecordingChoice(
+    SpotifyMatchChoiceRequired choice,
+    SourceReference selected,
+  ) async {
+    if (!identical(recordingChoice, choice)) return;
+    final epoch = _reconnectEpoch;
+    await _rememberSpotifyMatch(choice.track.trackId, selected);
+    if (epoch == _reconnectEpoch && identical(recordingChoice, choice)) {
+      await play();
+    }
+  }
+
   Timer? _reconnectTimer;
   int _reconnectEpoch = 0;
   int? _probeEpoch;

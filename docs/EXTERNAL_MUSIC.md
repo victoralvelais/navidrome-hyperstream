@@ -7,8 +7,16 @@
    downloaded from pinned Mornye registry locations and checksum-verified.
 2. Choose your preferred audio source for Spotify. Playback tries it first.
    If it cannot supply a recording, playback can check the other enabled audio
-   sources for that song. Each song starts with your preferred source, and
-   imports continue to use that source. When search, playback or an import needs
+   sources for that song. If an audio source returns HTTP 401 or 403 before
+   playback starts, another enabled source can independently match the song.
+   A verification prompt, an explicit rights restriction, or a provider request
+   to stop fallback ends that search. If identifier checks find no playable match,
+   HyperStream can search eligible sources by title and artist. A single close
+   match with a corroborating duration can play automatically. When the recording
+   is uncertain, tap **Choose recording** and select the edition or upload you
+   want. HyperStream remembers that selection on this device for future plays
+   of the same Spotify track. Imports use the preferred audio source.
+   When search, playback or an import needs
    verification, its browser opens directly over the current screen. All-source
    searches instead show a Verify action for each affected source, so successful
    results remain usable without opening several verification flows. Complete
@@ -196,9 +204,9 @@ network permissions, encrypted extension storage, signed sessions, cancellation
 and temporary file grants. Hyperstream's app version remains independent.
 
 The Dart adapter runs native calls in worker isolates. Its FFmpegKit command
-pump supports extension media preparation. Spotify recordings are matched by the
-chosen audio extension using ISRC, title, artist and duration. Failure to find a
-match stops that request; this version does not silently switch audio providers.
+pump supports extension media preparation. Spotify playback tries a saved recording
+choice first. Otherwise, it checks identifiers across enabled audio sources before
+searching by title and artist. Both passes share the playback time limit.
 The host preflights signed sessions before matching, streaming or downloading.
 Verification failures retain the audio provider's identity even when the queue
 fails before its first song loads. Successful verification resumes that song;

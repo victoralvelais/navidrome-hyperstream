@@ -10,10 +10,16 @@ import 'music_link.dart';
 import 'playback_diagnostics.dart';
 
 class SourceException implements Exception {
-  const SourceException(this.message, {this.retryable = true, this.facts});
+  const SourceException(
+    this.message, {
+    this.retryable = true,
+    this.facts,
+    this.skipFallback = false,
+  });
   final String message;
   final bool retryable;
   final PlaybackFailureFacts? facts;
+  final bool skipFallback;
   @override
   String toString() => message;
 }

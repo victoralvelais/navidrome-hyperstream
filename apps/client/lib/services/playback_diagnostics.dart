@@ -17,7 +17,13 @@ enum PlaybackOutcome { started, ready, failed, cancelled }
 /// Extract facts from private errors, never their text. The report is deliberately
 /// built from fixed labels and numbers, not a redacted copy of a provider log.
 class PlaybackFailureFacts {
-  PlaybackFailureFacts._(this.reasons, this.httpStatuses);
+  const PlaybackFailureFacts._(this.reasons, this.httpStatuses);
+  const PlaybackFailureFacts.noMatchingRecording()
+    : this._(const ['no-matching-recording'], const []);
+  const PlaybackFailureFacts.recordingChoiceRequired()
+    : this._(const ['recording-choice-required'], const []);
+  const PlaybackFailureFacts.incompleteProviderResponse()
+    : this._(const ['incomplete-provider-response'], const []);
   final List<String> reasons;
   final List<int> httpStatuses;
 
@@ -30,11 +36,12 @@ class PlaybackFailureFacts {
             .toSet()
             .toList()
           ..sort();
+    final words = text.replaceAll(RegExp(r'[_-]+'), ' ');
     final reasons = <String>[
       if (text.contains('all qobuz download providers failed'))
         'all-audio-providers-failed',
-      if (text.contains('verify_required') ||
-          text.contains('verification_required') ||
+      if (words.contains('verify required') ||
+          words.contains('verification required') ||
           text.contains('needs verification'))
         'verification-required',
       if (statuses.contains(429) ||
@@ -64,13 +71,26 @@ class PlaybackFailureFacts {
           text.contains('geo_blocked') ||
           text.contains('geo-blocked'))
         'access-rejected',
+      if (statuses.contains(451) ||
+          RegExp(
+            r'\b(?:geo(?:graphic(?:al)?)? ?|territor(?:y|ial) |region(?:al)? |'
+            r'country |market |rights? |licen[cs](?:e|ing) )'
+            r'(?:block|restrict|denied|unavailable|not available|not allowed|forbidden)|'
+            r'\b(?:unavailable|not (?:available|licensed|permitted|allowed|playable)|blocked|restricted)'
+            r' in (?:this |your |the )?(?:region|country|market|territory)|'
+            r'\b(?:licensing restrictions?|insufficient rights|no streaming rights)\b',
+          ).hasMatch(words))
+        'rights-restricted',
       if (statuses.contains(404) ||
           text.contains('track_unavailable') ||
           text.contains('track unavailable') ||
           text.contains('track not found') ||
           text.contains('not available for streaming'))
         'recording-unavailable',
-      if (text.contains('cloudflare challenge')) 'upstream-challenge',
+      if (words.contains('no match') || words.contains('no results'))
+        'no-matching-recording',
+      if (words.contains('cloudflare challenge') || words.contains('captcha'))
+        'upstream-challenge',
       if (text.contains('unexpected html') ||
           text.contains('non-json response'))
         'unexpected-response-format',
@@ -110,29 +130,45 @@ class PlaybackFailureFacts {
 
   /// A different enabled source may serve the same recording for these
   /// failures. Any additional reason requiring user action takes precedence.
-  bool get allowsAudioFallback => reasons.every(
-    const {
-      'recording-unavailable',
-      'timeout',
-      'provider-unavailable',
-      'upstream-service-error',
-      'connection-error',
-      'runtime-busy',
-      'all-audio-providers-failed',
-      'incomplete-provider-response',
-      'unexpected-response-format',
-    }.contains,
-  );
+  static const _fallbackReasons = {
+    'recording-unavailable',
+    'no-matching-recording',
+    'timeout',
+    'provider-unavailable',
+    'upstream-service-error',
+    'connection-error',
+    'runtime-busy',
+    'all-audio-providers-failed',
+    'incomplete-provider-response',
+    'unexpected-response-format',
+  };
+
+  bool get allowsAudioFallback => reasons.every(_fallbackReasons.contains);
+  bool get isNoMatch =>
+      reasons.length == 1 && reasons.first == 'no-matching-recording';
+
+  /// A plain 401/403 ends this provider's attempt. Other Spotify audio
+  /// candidates match and authorize the recording through their own provider.
+  bool get allowsIndependentAudioSource =>
+      allowsAudioFallback ||
+      (httpStatuses.any(const {401, 403}.contains) &&
+          reasons.every(
+            (reason) =>
+                reason == 'access-rejected' ||
+                _fallbackReasons.contains(reason),
+          ));
 
   /// These failures already exhausted extension retries or need user action.
   /// Retrying from the native player would repeat the whole provider chain.
   bool get retryable => !reasons.any(
     const {
       'all-audio-providers-failed',
+      'recording-choice-required',
       'recording-unavailable',
       'preview-only',
       'rate-limited',
       'access-rejected',
+      'rights-restricted',
       'request-auth-invalid',
       'session-invalid',
       'ticket-rejected',

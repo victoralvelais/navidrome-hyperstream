@@ -4,10 +4,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:hyperstream_client/features/player/player_controls.dart';
 import 'package:hyperstream_client/features/search/external_music_page.dart';
 import 'package:hyperstream_client/features/search/library_search.dart';
 import 'package:hyperstream_client/models/library.dart';
 import 'package:hyperstream_client/models/source_reference.dart';
+import 'package:hyperstream_client/services/external_provider.dart';
 import 'package:hyperstream_client/services/external_sources.dart';
 import 'package:hyperstream_client/services/music_provider.dart';
 import 'package:hyperstream_client/services/music_sources.dart';
@@ -24,6 +26,25 @@ const _spotifyUrl = 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC';
 const _spotifyPlaylistUrl =
     'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M';
 final _play = find.byKey(const ValueKey('music-link-play'));
+
+const _recordings = [
+  Track(
+    id: 'tidal-studio',
+    title: 'Studio recording',
+    artist: 'Artist',
+    album: 'Studio album',
+    duration: Duration(minutes: 3),
+    source: SourceReference(sourceId: 'mornye:tidal-web', trackId: '101'),
+  ),
+  Track(
+    id: 'tidal-live',
+    title: 'Live recording',
+    artist: 'Artist',
+    album: 'Live album',
+    duration: Duration(minutes: 4),
+    source: SourceReference(sourceId: 'mornye:tidal-web', trackId: '102'),
+  ),
+];
 
 Map<String, Object> _song(String id, String name, {bool available = true}) => {
   'id': id,
@@ -288,6 +309,155 @@ void main() {
     expect(find.text('New song'), findsOneWidget);
   });
 
+  testWidgets(
+    'choosing a Spotify recording saves it before retrying playback',
+    (tester) async {
+      final fixture = await _Fixture.open(tester);
+      fixture.catalog.audioProvider = 'tidal-web';
+      fixture.catalog.respond = (_, _) async =>
+          _song('spotify', 'Spotify song');
+      fixture.sources.prepare = (track, _) async {
+        if (fixture.catalog.rememberedMatches.isEmpty) {
+          throw SpotifyMatchChoiceRequired(track, _recordings);
+        }
+      };
+
+      await fixture.enter(_spotifyUrl);
+      await tester.tap(_play);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Choose recording'));
+      await tester.pumpAndSettle();
+      expect(find.text('Choose a recording'), findsOneWidget);
+      expect(find.text('Studio recording'), findsOneWidget);
+      expect(find.text('Live recording'), findsOneWidget);
+      expect(fixture.playback.queue.value.single.id, 'prior');
+      expect(fixture.catalog.rememberedMatches, isEmpty);
+
+      await tester.tap(find.text('Live recording'));
+      await tester.pumpAndSettle();
+      expect(fixture.catalog.rememberedMatches, [('spotify', '102')]);
+      expect(fixture.sources.preflightCalls, ['spotify', 'spotify']);
+      expect(fixture.playback.queue.value.single.title, 'Spotify song');
+      expect(fixture.player.playCalls, 2);
+      expect(find.text('Choose recording'), findsNothing);
+      await fixture.playback.pause();
+    },
+  );
+
+  testWidgets('canceling the Spotify recording picker preserves playback', (
+    tester,
+  ) async {
+    final fixture = await _Fixture.open(tester);
+    fixture.catalog.audioProvider = 'tidal-web';
+    fixture.catalog.respond = (_, _) async => _song('spotify', 'Spotify song');
+    fixture.sources.prepare = (track, _) async {
+      throw SpotifyMatchChoiceRequired(track, _recordings);
+    };
+
+    await fixture.enter(_spotifyUrl);
+    await tester.tap(_play);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Choose recording'));
+    await tester.pumpAndSettle();
+    expect(find.text('Choose a recording'), findsOneWidget);
+
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.text('Choose a recording'), findsNothing);
+    expect(fixture.catalog.rememberedMatches, isEmpty);
+    expect(fixture.sources.preflightCalls, ['spotify']);
+    expect(fixture.playback.queue.value.single.id, 'prior');
+    expect(fixture.player.playCalls, 1);
+    expect(tester.widget<FilledButton>(_play).onPressed, isNotNull);
+
+    await tester.tap(find.text('Choose recording'));
+    await tester.pumpAndSettle();
+    fixture.catalog.respond = (_, _) async => _song('456', 'New song');
+    await fixture.enter(_nextUrl);
+    await tester.tap(find.text('Studio recording'));
+    await tester.pumpAndSettle();
+    expect(find.text('New song'), findsOneWidget);
+    expect(fixture.catalog.rememberedMatches, isEmpty);
+    expect(fixture.sources.preflightCalls, ['spotify']);
+    expect(fixture.playback.queue.value.single.id, 'prior');
+  });
+
+  testWidgets(
+    'a failed native Spotify load can recover the selected queue row',
+    (tester) async {
+      final fixture = await _Fixture.open(tester, playerControls: true);
+      const tracks = [
+        Track(
+          id: 'other',
+          title: 'Other song',
+          artist: 'Artist',
+          album: '',
+          duration: Duration(minutes: 3),
+        ),
+        Track(
+          id: 'spotify',
+          title: 'Spotify song',
+          artist: 'Artist',
+          album: '',
+          duration: Duration(minutes: 3),
+          source: SourceReference(
+            sourceId: 'mornye:spotify-web',
+            trackId: 'spotify',
+          ),
+        ),
+      ];
+      final choice = SpotifyMatchChoiceRequired(tracks[1].source!, _recordings);
+      fixture.sourceFailure = (track) =>
+          track.identity == choice.track.identity ? choice : null;
+      fixture.player.failNextLoad = true;
+      await fixture.playback.playAlbum(fixture.client, tracks, 1);
+      await tester.pumpAndSettle();
+      expect(fixture.playback.error.value, isNotNull);
+
+      await tester.tap(find.text('Choose recording'));
+      await tester.pumpAndSettle();
+      expect(find.text('Choose a recording'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(find.text('Choose a recording'), findsNothing);
+      expect(fixture.catalog.rememberedMatches, isEmpty);
+      expect(fixture.playback.queue.value.map((song) => song.id), [
+        'other',
+        'spotify',
+      ]);
+      expect(fixture.player.playCalls, 1);
+
+      await tester.tap(find.text('Choose recording'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Studio recording'));
+      await tester.pumpAndSettle();
+      expect(fixture.catalog.rememberedMatches, [('spotify', '101')]);
+      expect(fixture.playback.error.value, isNull);
+      expect(fixture.playback.queue.value.map((song) => song.id), [
+        'other',
+        'spotify',
+      ]);
+      expect(fixture.player.currentIndex, 1);
+      expect(fixture.player.playCalls, 2);
+      await fixture.playback.pause();
+
+      fixture.player.failNextLoad = true;
+      await fixture.playback.playAlbum(fixture.client, tracks, 1);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Choose recording'));
+      await tester.pumpAndSettle();
+
+      await fixture.playback.playAlbum(fixture.client, [tracks.first], 0);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Live recording'));
+      await tester.pumpAndSettle();
+      expect(fixture.catalog.rememberedMatches, [('spotify', '101')]);
+      expect(fixture.playback.queue.value.single.id, 'other');
+      expect(fixture.player.playCalls, 3);
+      await fixture.playback.pause();
+    },
+  );
+
   testWidgets('a Spotify playlist row replaces a pending Qobuz retry', (
     tester,
   ) async {
@@ -413,6 +583,7 @@ class _Fixture {
     }),
   );
   final player = FakePlayer();
+  SourceException? Function(SourceReference)? sourceFailure;
   final libraryRequests = <Uri>[];
   final monochromeRequests = <Uri>[];
   Future<http.Response> Function(http.Request) monochromeResponse = (_) async =>
@@ -430,12 +601,16 @@ class _Fixture {
     player: player,
     configureSession: (_) async {},
     sourceStreamUri: (track) => Uri.https('audio.example', '/${track.trackId}'),
+    sourceFailure: (track) => sourceFailure?.call(track),
+    resetSourcePlayback: () async {},
+    rememberSpotifyMatch: catalog.rememberSpotifyMatch,
   );
   late WidgetTester tester;
 
   static Future<_Fixture> open(
     WidgetTester tester, {
     bool onlinePage = true,
+    bool playerControls = false,
   }) async {
     final fixture = _Fixture()..tester = tester;
     final client = fixture.client;
@@ -451,7 +626,11 @@ class _Fixture {
     });
     await tester.pumpWidget(
       MaterialApp(
-        home: onlinePage
+        home: playerControls
+            ? Scaffold(
+                body: PlayerControls(client: client, playback: playback),
+              )
+            : onlinePage
             ? ExternalMusicPage(
                 client: client,
                 playback: playback,
@@ -508,6 +687,7 @@ class _Catalog extends MornyeSources {
     ];
   }
   final calls = <(String, String, dynamic)>[];
+  final rememberedMatches = <(String, String)>[];
   Future<dynamic> Function(Map<String, dynamic>, Future<void>?) respond = (
     _,
     _,
@@ -515,6 +695,14 @@ class _Catalog extends MornyeSources {
 
   @override
   Future<void> restore() async {}
+
+  @override
+  Future<void> rememberSpotifyMatch(
+    String spotifyTrackId,
+    SourceReference candidate,
+  ) async {
+    rememberedMatches.add((spotifyTrackId, candidate.trackId));
+  }
 
   @override
   Future<dynamic> execute(Map<String, dynamic> request, {Future<void>? abort}) {

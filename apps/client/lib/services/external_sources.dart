@@ -39,8 +39,14 @@ class MornyeExtension {
 }
 
 class ProviderVerificationRequired extends SourceException {
-  ProviderVerificationRequired(this.providerId, {String? name})
-    : super('${name ?? 'This source'} needs verification to continue.');
+  ProviderVerificationRequired(
+    this.providerId, {
+    String? name,
+    String detail = '',
+  }) : super(
+         '${name ?? 'This source'} needs verification to continue.',
+         facts: PlaybackFailureFacts.read('verification_required $detail'),
+       );
   final String providerId;
 }
 
@@ -79,6 +85,50 @@ class MornyeSources extends ChangeNotifier {
   final Future<String> Function(Uri, String) _authenticate;
   static const _masterKey = 'hyperstream.mornye.master.v1';
   static const _choicesKey = 'hyperstream.mornye.choices.v1';
+
+  String _matchKey(String spotifyTrackId) =>
+      'hyperstream.spotify-match.v1.${sha256.convert(utf8.encode(spotifyTrackId))}';
+
+  Future<SourceReference?> rememberedSpotifyMatch(String spotifyTrackId) async {
+    try {
+      final raw = await _read(_matchKey(spotifyTrackId));
+      if (raw == null) return null;
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+      final match = SourceReference.fromJson(data);
+      return _canPlayMatch(match) ? match : null;
+    } on Object {
+      // Normal matching is still available if this device preference is unreadable.
+      return null;
+    }
+  }
+
+  bool _canPlayMatch(SourceReference candidate) =>
+      candidate.available &&
+      candidate.trackId.trim().isNotEmpty &&
+      enabled.any((e) => e.audio && candidate.sourceId == 'mornye:${e.id}');
+
+  Future<void> rememberSpotifyMatch(
+    String spotifyTrackId,
+    SourceReference candidate,
+  ) async {
+    if (spotifyTrackId.isEmpty || !_canPlayMatch(candidate)) {
+      throw const SourceException('This recording is no longer available.');
+    }
+    final key = _matchKey(spotifyTrackId);
+    final value = jsonEncode({
+      'sourceId': candidate.sourceId,
+      'trackId': candidate.trackId,
+    });
+    try {
+      await _write(key, value);
+      if (await _read(key) != value) throw const FormatException();
+    } on Object {
+      throw const SourceException(
+        'Could not save this recording choice. Try again.',
+      );
+    }
+  }
+
   List<MornyeExtension> extensions = [];
   String? selected;
   String? audioProvider;
@@ -314,53 +364,45 @@ class MornyeSources extends ChangeNotifier {
           result['success'] != false &&
           result['needs_verification'] != true &&
           result['available'] == false) {
-        final detail = result['reason'] is String
-            ? result['reason'] as String
-            : '';
+        final detail = _failureDetail(result);
         final facts = PlaybackFailureFacts.read(detail);
-        if ((!facts.reasons.contains('unclassified-error') &&
-                !facts.allowsAudioFallback) ||
-            result['skip_fallback'] == true) {
+        if (result['skip_fallback'] == true ||
+            facts.reasons.any(
+              (r) => r != 'unclassified-error' && r != 'no-matching-recording',
+            )) {
           record(PlaybackOutcome.failed, detail);
-          await _checkVerification(providerId);
+          await _checkVerification(providerId, detail);
           throw SourceException(
             _providerFailure(providerId, detail),
-            retryable: false,
-            facts: result['skip_fallback'] == true ? null : facts,
+            retryable:
+                result['skip_fallback'] != true &&
+                facts.allowsAudioFallback &&
+                facts.retryable,
+            facts: facts,
+            skipFallback: result['skip_fallback'] == true,
           );
         }
       }
       if (result is Map &&
           (result['success'] == false ||
               result['needs_verification'] == true)) {
-        final detail = [
-          if (result['needs_verification'] == true) 'verification_required',
-          for (final key in [
-            'error_message',
-            'error',
-            'error_code',
-            'error_type',
-          ])
-            if (result[key] is String) result[key] as String,
-          if (result['provider_failures'] is List)
-            for (final failure
-                in (result['provider_failures'] as List)
-                    .take(12)
-                    .whereType<Map>())
-              for (final key in ['message', 'code'])
-                if (failure[key] is String) failure[key] as String,
-        ].join(' ');
+        final detail = _failureDetail(result);
         record(PlaybackOutcome.failed, detail, result['provider_failures']);
-        await _checkVerification(request['id'] as String?);
+        await _checkVerification(providerId, detail);
         if (request['id'] == 'soundcloud' &&
             result['error_code'] == 'track_unavailable') {
           throw SourceException(
             'This SoundCloud upload does not offer a full playable stream. Try another upload.',
             retryable: false,
             facts: PlaybackFailureFacts.read(detail),
+            skipFallback: result['skip_fallback'] == true,
           );
         }
-        throw _providerException(providerId, detail);
+        throw _providerException(
+          providerId,
+          detail,
+          skipFallback: result['skip_fallback'] == true,
+        );
       }
       if (request['op'] == 'save_settings') {
         revision++;
@@ -370,7 +412,7 @@ class MornyeSources extends ChangeNotifier {
       return result;
     } on MornyeHostException catch (failure) {
       record(PlaybackOutcome.failed, failure.detail);
-      await _checkVerification(request['id'] as String?);
+      await _checkVerification(providerId, failure.detail);
       throw _providerException(providerId, failure.detail);
     } finally {
       finished = true;
@@ -382,12 +424,34 @@ class MornyeSources extends ChangeNotifier {
     }
   }
 
-  SourceException _providerException(String? id, String detail) {
+  static String _failureDetail(Map result) => [
+    if (result['needs_verification'] == true) 'verification_required',
+    for (final key in [
+      'reason',
+      'error_message',
+      'error',
+      'error_code',
+      'error_type',
+    ])
+      if (result[key] is String) result[key] as String,
+    if (result['provider_failures'] is List)
+      for (final failure
+          in (result['provider_failures'] as List).take(12).whereType<Map>())
+        for (final key in ['message', 'code'])
+          if (failure[key] is String) failure[key] as String,
+  ].join(' ');
+
+  SourceException _providerException(
+    String? id,
+    String detail, {
+    bool skipFallback = false,
+  }) {
     final facts = PlaybackFailureFacts.read(detail);
     return SourceException(
       _providerFailure(id, detail),
-      retryable: facts.retryable,
+      retryable: !skipFallback && facts.retryable,
       facts: facts,
+      skipFallback: skipFallback,
     );
   }
 
@@ -396,6 +460,18 @@ class MornyeSources extends ChangeNotifier {
     // Classify known extension/runtime errors, but never surface the original
     // text: it can contain signed URLs, headers, session grants or response data.
     final reasons = PlaybackFailureFacts.read(detail).reasons;
+    if (reasons.contains('verification-required')) {
+      return '$provider needs verification. Open Home > Music sources to review verification.';
+    }
+    if (reasons.contains('rights-restricted')) {
+      return '$provider restricts access to this recording in this location or under its licensing terms.';
+    }
+    if (reasons.contains('access-rejected') ||
+        reasons.contains('request-auth-invalid') ||
+        reasons.contains('session-invalid') ||
+        reasons.contains('ticket-rejected')) {
+      return '$provider rejected access to this request. Review its verification and settings in Home > Music sources.';
+    }
     if (reasons.contains('rate-limited')) {
       return '$provider is limiting requests. Wait a little before retrying, or choose another source.';
     }
@@ -406,12 +482,6 @@ class MornyeSources extends ChangeNotifier {
         reasons.contains('provider-unavailable') ||
         reasons.contains('provider-account-unavailable')) {
       return '$provider’s audio service is temporarily unavailable. Try again later or choose another source.';
-    }
-    if (reasons.contains('access-rejected') ||
-        reasons.contains('request-auth-invalid') ||
-        reasons.contains('session-invalid') ||
-        reasons.contains('ticket-rejected')) {
-      return '$provider rejected access to this request. Try again or choose another source.';
     }
     if (reasons.contains('recording-unavailable')) {
       return '$provider could not provide this recording. Choose another source.';
@@ -427,7 +497,7 @@ class MornyeSources extends ChangeNotifier {
     return '$provider could not complete this request. Try again or choose another source.';
   }
 
-  Future<void> _checkVerification(String? id) async {
+  Future<void> _checkVerification(String? id, String detail) async {
     if (id == null) return;
     final dynamic pending;
     try {
@@ -446,7 +516,7 @@ class MornyeSources extends ChangeNotifier {
         privateError: 'verification_required',
       );
       verification.value = id;
-      throw ProviderVerificationRequired(id, name: name(id));
+      throw ProviderVerificationRequired(id, name: name(id), detail: detail);
     }
   }
 

@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,6 +11,7 @@ import 'package:hyperstream_client/models/library.dart';
 import 'package:hyperstream_client/models/source_reference.dart';
 import 'package:hyperstream_client/services/external_sources.dart';
 import 'package:hyperstream_client/services/navidrome_client.dart';
+import 'package:hyperstream_client/services/playback_diagnostics.dart';
 import 'package:hyperstream_client/services/playback_service.dart';
 import 'package:hyperstream_client/services/playback_store.dart';
 import 'package:hyperstream_client/services/recent_radio_service.dart';
@@ -397,9 +399,11 @@ void main() {
       );
       final player = FakePlayer()..failNextLoad = true;
       final verification = Completer<bool>();
+      final diagnostics = PlaybackDiagnostics();
       var prompts = 0;
       final playback = PlaybackService(
         player: player,
+        diagnostics: diagnostics,
         sourceStreamUri: (_) => Uri.parse('http://127.0.0.1/synthetic'),
         sourceFailure: (_) => sources.verification.value == 'tidal-web'
             ? ProviderVerificationRequired('tidal-web', name: 'Tidal')
@@ -424,6 +428,12 @@ void main() {
       expect(player.currentIndex, isNull);
       expect(playback.trackAt(0), isNull);
       expect(playback.error.value, contains('Tidal needs verification'));
+      final report = jsonDecode(diagnostics.report()) as Map<String, dynamic>;
+      final failedPlayerEvent = (report['events'] as List).singleWhere(
+        (event) => event['stage'] == 'player' && event['outcome'] == 'failed',
+      );
+      expect(failedPlayerEvent['source'], 'Tidal');
+      expect(failedPlayerEvent['reasons'], contains('verification-required'));
       expect(playback.reconnecting, false);
       expect(prompts, 1);
       player.errors.add(PlayerException(1, 'private', 0));

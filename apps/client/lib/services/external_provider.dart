@@ -13,6 +13,8 @@ import 'remote_transfer_background.dart';
 import 'source_audio_preparation.dart';
 import 'playback_diagnostics.dart';
 
+part 'spotify_recording_search.dart';
+
 class MornyeProvider implements MusicProvider {
   MornyeProvider(this.sources, this.extensionId, this.proxy, {this.linkClient});
   final MornyeSources sources;
@@ -551,12 +553,27 @@ class MornyeAcquisition {
         },
       ],
     }, abort: abort);
+    final matched = result is Map ? result['track_id'] : null;
     if (result is! Map ||
         result['available'] != true ||
-        result['track_id'] == null ||
-        result['track_id'].toString().trim().isEmpty) {
-      throw const SourceException(
-        'No matching recording was found on your audio source. Try another source.',
+        (matched is! String && matched is! int) ||
+        matched.toString().trim().isEmpty) {
+      final noMatch = result is Map && result['available'] == false;
+      final facts = noMatch
+          ? const PlaybackFailureFacts.noMatchingRecording()
+          : const PlaybackFailureFacts.incompleteProviderResponse();
+      sources.diagnostics.record(
+        stage: PlaybackStage.match,
+        outcome: PlaybackOutcome.failed,
+        sourceId: 'mornye:$audio',
+        recording: sources.diagnostics.recording(track.sourceId, track.trackId),
+        facts: facts,
+      );
+      throw SourceException(
+        noMatch
+            ? '${sources.name(audio)} found no matching recording.'
+            : '${sources.name(audio)} returned an incomplete match response.',
+        facts: facts,
       );
     }
     sources.diagnostics.record(
@@ -704,6 +721,13 @@ class MornyePlaybackSession {
   final _active = <_PlaybackOperation>{};
   (String, String)? _winner;
   List<String>? _providers;
+  int _nextProvider = 0;
+  final _searchProviders = <String>[];
+  int _nextSearch = 0;
+  final _attemptedRecordings = <(String, String)>{};
+  final _choices = <Track>[];
+  final _blockedProviders = <String>{};
+  bool _checkedRemembered = false;
   final _tried = <String>[];
   Map? _metadata;
   final _elapsed = Stopwatch();
@@ -772,8 +796,40 @@ class MornyePlaybackSession {
       }
     }
     var last = previousFailure;
-    while (_tried.length < providers.length) {
+    if (previousFailure != null && _winner != null) {
+      _afterProviderFailure(_winner!.$1, previousFailure);
+    }
+    if (canFallback && !_checkedRemembered) {
+      _checkedRemembered = true;
+      final remembered = await _run(
+        remainingBudget,
+        (_) => _sources.rememberedSpotifyMatch(_track.trackId),
+      );
+      if (remembered != null && remembered.available) {
+        final id = remembered.sourceId.replaceFirst('mornye:', '');
+        if (providers.contains(id) && _sources.has(id)) {
+          try {
+            return await _useCandidate(
+              id,
+              remembered.trackId,
+              remainingBudget * (2 / 3),
+              use,
+            );
+          } on SourceException catch (error) {
+            if (_cancelled) throw _cancelledError;
+            if (!_canTryAnother(error)) rethrow;
+            last = error;
+            if (error.facts?.allowsAudioFallback == false) {
+              _blockedProviders.add(id);
+            }
+          }
+        }
+      }
+    }
+    while (_nextProvider < providers.length) {
       if (_cancelled) throw _cancelledError;
+      final id = providers[_nextProvider++];
+      if (!_sources.has(id) || _blockedProviders.contains(id)) continue;
       final availableTime = remainingBudget;
       if (canFallback && availableTime <= Duration.zero) {
         last = SourceException(
@@ -782,12 +838,10 @@ class MornyePlaybackSession {
         );
         break;
       }
-      final id = providers[_tried.length];
       _tried.add(id);
-      if (!_sources.has(id)) continue;
       final limit = !canFallback
           ? null
-          : _tried.length == providers.length
+          : _nextProvider == providers.length
           ? availableTime
           : availableTime * (2 / 3);
       try {
@@ -800,20 +854,127 @@ class MornyePlaybackSession {
       } on SourceException catch (error) {
         if (_cancelled) throw _cancelledError;
         if (!canFallback || !_canTryAnother(error)) rethrow;
-        last = error;
+        _afterProviderFailure(id, error);
+        // A later catalog miss adds no explanation for an earlier provider
+        // that matched the recording but failed to supply audio.
+        if (last == null || error.facts?.isNoMatch != true) {
+          last = error;
+        }
       }
     }
     if (_cancelled) throw _cancelledError;
+    final terms = _metadata == null ? null : _RecordingTerms.from(_metadata!);
+    while (terms != null &&
+        _nextSearch < _searchProviders.length &&
+        remainingBudget > Duration.zero) {
+      final id = _searchProviders[_nextSearch++];
+      if (!_sources.has(id) || _blockedProviders.contains(id)) continue;
+      try {
+        final limit = _nextSearch == _searchProviders.length
+            ? remainingBudget
+            : remainingBudget * (2 / 3);
+        final matches = await _search(id, terms, limit);
+        if (!_sources.has(id) || matches.isEmpty) continue;
+        if (matches.length == 1 && matches.single.$2) {
+          final candidate = matches.single.$1.source!;
+          _sources.diagnostics.record(
+            stage: PlaybackStage.match,
+            outcome: PlaybackOutcome.ready,
+            sourceId: candidate.sourceId,
+            recording: _sources.diagnostics.recording(
+              _track.sourceId,
+              _track.trackId,
+            ),
+            matchedRecording: _sources.diagnostics.recording(
+              candidate.sourceId,
+              candidate.trackId,
+            ),
+          );
+          final resolveBudget = _nextSearch < _searchProviders.length
+              ? remainingBudget * (2 / 3)
+              : remainingBudget;
+          return await _useCandidate(id, candidate.trackId, resolveBudget, use);
+        }
+        _choices.addAll(matches.map((match) => match.$1));
+      } on SourceException catch (error) {
+        if (_cancelled) throw _cancelledError;
+        if (!_canTryAnother(error)) rethrow;
+        if (last == null || error.facts?.isNoMatch != true) last = error;
+      }
+    }
+    if (_cancelled) throw _cancelledError;
+    final choices = _choices
+        .where(
+          (track) =>
+              _sources.has(track.source!.sourceId.replaceFirst('mornye:', '')),
+        )
+        .toList();
+    if (choices.isNotEmpty) {
+      final choice = SpotifyMatchChoiceRequired(_track, choices);
+      _sources.diagnostics.record(
+        stage: PlaybackStage.match,
+        outcome: PlaybackOutcome.failed,
+        sourceId: _track.sourceId,
+        recording: _sources.diagnostics.recording(
+          _track.sourceId,
+          _track.trackId,
+        ),
+        facts: choice.facts,
+      );
+      throw choice;
+    }
     final sourcesTried = _tried.isEmpty
         ? ''
         : ' using ${_tried.map(_sources.name).join(', ')}';
+    if (last?.facts?.isNoMatch == true) {
+      throw SourceException(
+        'No matching recording was found$sourcesTried. Search by title and artist or paste a direct music link.',
+        retryable: false,
+        facts: last!.facts,
+      );
+    }
     throw SourceException(
       'Could not play this Spotify recording$sourcesTried.'
-      '${last == null ? '' : ' ${last.message}'}',
+      '${last == null ? '' : ' ${last.message}'}'
+      '${last?.facts?.reasons.contains('access-rejected') == true ? ' You can choose a different preferred audio source for Spotify in Home > Music sources.' : ''}',
       retryable: false,
       facts: last?.facts,
     );
   }
+
+  void _afterProviderFailure(String id, SourceException error) {
+    final facts = error.facts;
+    if (facts == null) return;
+    if (!facts.allowsAudioFallback) _blockedProviders.add(id);
+    final causes = facts.reasons.where(
+      (reason) => reason != 'all-audio-providers-failed',
+    );
+    if (causes.isNotEmpty &&
+        causes.every(
+          (r) => r == 'no-matching-recording' || r == 'recording-unavailable',
+        ) &&
+        !_searchProviders.contains(id)) {
+      _searchProviders.add(id);
+    }
+  }
+
+  Future<List<(Track, bool)>> _search(
+    String id,
+    _RecordingTerms terms,
+    Duration limit,
+  ) => _run(limit, (op) async {
+    final response = await _sources.execute({
+      'op': 'call',
+      'id': id,
+      'method': 'customSearch',
+      'args': [
+        '${terms.title} ${terms.artist}',
+        {'limit': 8, 'type': 'track'},
+      ],
+    }, abort: op.abort.future);
+    op.check();
+    return terms.matches(id, response, _attemptedRecordings);
+  });
 
   /// A range request for an already playing stream must stay on the same file.
   Future<T> refresh<T>(UseMornyePlayback<T> use) async {
@@ -850,6 +1011,13 @@ class MornyePlaybackSession {
               op.abort.future,
             );
         op.check();
+        if (matched == null && _attemptedRecordings.contains((id, recording))) {
+          throw const SourceException(
+            'This recording was already tried.',
+            facts: PlaybackFailureFacts.noMatchingRecording(),
+          );
+        }
+        _attemptedRecordings.add((id, recording));
         final resolved = await _acquisition._resolveMatched(
           id,
           recording,
@@ -888,8 +1056,10 @@ class MornyePlaybackSession {
   }
 
   static bool _canTryAnother(SourceException error) {
-    if (error is ProviderVerificationRequired) return false;
-    return error.facts?.allowsAudioFallback ?? error.retryable;
+    if (error is ProviderVerificationRequired || error.skipFallback) {
+      return false;
+    }
+    return error.facts?.allowsIndependentAudioSource ?? error.retryable;
   }
 
   Future<T> _run<T>(

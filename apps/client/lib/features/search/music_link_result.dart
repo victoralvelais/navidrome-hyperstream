@@ -12,6 +12,7 @@ import '../../services/navidrome_client.dart';
 import '../../services/playback_service.dart';
 import '../../widgets/music_source_icon.dart';
 import '../library/cover_art.dart';
+import '../player/recording_choice_sheet.dart';
 import '../settings/music_source_settings.dart';
 import 'source_import_action.dart';
 
@@ -61,6 +62,7 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
   Future<void>? _nativeLoad;
   int? _startingIndex;
   String? _playError;
+  Future<void> Function()? _chooseRecording;
   bool _showPlaySettings = false;
   bool _needsSource = false;
   String? _error;
@@ -128,6 +130,7 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
     _playAbort = null;
     _startingIndex = null;
     _playError = null;
+    _chooseRecording = null;
   }
 
   @override
@@ -304,7 +307,27 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
           '$_providerName took too long to start this song. Try again.',
         _ => 'Playback couldn’t start. Try again.',
       };
-      _showPlaySettings = _link?.providerId == 'spotify-web';
+      _showPlaySettings =
+          _link?.providerId == 'spotify-web' &&
+          failure is! SpotifyMatchChoiceRequired;
+      if (failure is SpotifyMatchChoiceRequired) {
+        _chooseRecording = () async {
+          final chosen = await chooseSpotifyRecording(context, failure);
+          if (chosen == null || !mounted || request != _playRequest) return;
+          try {
+            await sources.extensions!.rememberSpotifyMatch(
+              failure.track.trackId,
+              chosen,
+            );
+          } on SourceException catch (error) {
+            if (mounted && request == _playRequest) {
+              setState(() => _playError = error.message);
+            }
+            return;
+          }
+          if (mounted && request == _playRequest) await _play(tracks, index);
+        };
+      }
       if (!abort.isCompleted) abort.complete();
     } finally {
       if (mounted && request == _playRequest) {
@@ -518,6 +541,11 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Semantics(liveRegion: true, child: Text(message)),
+            if (_chooseRecording != null)
+              TextButton(
+                onPressed: _chooseRecording,
+                child: const Text('Choose recording'),
+              ),
             if (_showPlaySettings)
               TextButton(
                 onPressed: _settings,
