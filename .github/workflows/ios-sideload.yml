@@ -223,6 +223,33 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Make unzip available for Flutter setup
+        shell: bash
+        run: |
+          if command -v unzip >/dev/null; then
+            exit 0
+          fi
+
+          # The pinned Flutter action expects unzip -q -o ARCHIVE -d DIRECTORY.
+          # Git for Windows may omit unzip. Windows' system tar supports ZIP.
+          if [[ ! -x "$(cygpath --sysdir)/tar.exe" ]]; then
+            echo "::error::Windows system tar.exe is required when unzip is unavailable."
+            exit 1
+          fi
+
+          shim_dir="$(cygpath -u "$RUNNER_TEMP")/flutter-zip-tools"
+          mkdir -p "$shim_dir"
+          cat > "$shim_dir/unzip" <<'BASH'
+          #!/usr/bin/env bash
+          if [[ $# -ne 5 || $1 != -q || $2 != -o || $4 != -d ]]; then
+            echo "Expected unzip -q -o ARCHIVE -d DIRECTORY" >&2
+            exit 2
+          fi
+          exec "$(cygpath --sysdir)/tar.exe" -xf "$3" -C "$5"
+          BASH
+          chmod +x "$shim_dir/unzip"
+          cygpath -w "$shim_dir" >> "$GITHUB_PATH"
+
       - name: Set up Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
