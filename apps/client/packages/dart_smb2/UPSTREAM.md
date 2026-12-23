@@ -17,3 +17,10 @@ for each platform. It loads them dynamically; iOS and Windows builds must verify
 packaging. Preserve LICENSE and NOTICE. Native notices are also bundled in the
 application's open-source licenses. No SMB authentication or cryptography is
 implemented by Hyperstream itself.
+
+On Intel macOS release runners, Flutter 3.47.9 writes the absolute native
+asset path into the dylib's Mach-O install name for `flutter test`. The pinned
+x86_64 slice has too little load-command space for the normal GitHub checkout
+path. The workflow stages host test outputs under a short `/tmp` path and
+restores Flutter's default build directory before the iOS device build. The
+upstream binaries, checksums, and asset ID stay the same.

@@ -48,7 +48,7 @@ jobs:
     needs: release-source
     name: Unsigned iPhone and iPad release
     runs-on: ${{ inputs.intel_mac && 'macos-26-intel' || 'macos-26' }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.intel_mac && 75 || 45 }}
     defaults:
       run:
         shell: bash
@@ -93,6 +93,22 @@ jobs:
       - name: Analyze and test
         run: |
           flutter analyze --no-pub
+          if [[ "$RUNNER_ARCH" == X64 ]]; then
+            # Flutter test writes the absolute staged path into the SMB dylib.
+            # The Intel slice has limited Mach-O header space for that path.
+            test_build_dir="$(mktemp -d /tmp/hyperstream.XXXXXX)"
+            relative_build_dir="$(python3 -c 'import os, sys; print(os.path.relpath(sys.argv[1]))' "$test_build_dir")"
+            restore_build_dir() {
+              local status=$?
+              if ! flutter config --build-dir=; then
+                echo "::error::Could not restore the default Flutter build directory."
+                if (( status == 0 )); then status=1; fi
+              fi
+              exit "$status"
+            }
+            trap restore_build_dir EXIT
+            flutter config --build-dir="$relative_build_dir"
+          fi
           flutter test --no-pub
 
       - name: Verify native artwork conversion without Flutter rendering
