@@ -189,6 +189,10 @@ class _QueuePageState extends State<_QueuePage> {
             final upcoming = playback.upcomingIndices;
             final shuffle = state.shuffleMode != AudioServiceShuffleMode.none;
             final busy = state.processingState == AudioProcessingState.loading;
+            final canEditQueue =
+                !busy &&
+                state.processingState != AudioProcessingState.error &&
+                !playback.strictMix;
             return Scaffold(
               backgroundColor: Colors.transparent,
               extendBody: true,
@@ -481,8 +485,7 @@ class _QueuePageState extends State<_QueuePage> {
                                 tooltip: 'Queue actions for ${next.title}',
                                 icon: const AppIcon(Icons.more_horiz_rounded),
                                 enabled:
-                                    !busy &&
-                                    (song != null || !playback.strictMix),
+                                    !busy && (song != null || canEditQueue),
                                 itemBuilder: (_) => [
                                   if (song != null)
                                     menuAction(
@@ -494,7 +497,7 @@ class _QueuePageState extends State<_QueuePage> {
                                     'remove',
                                     'Remove from queue',
                                     Icons.remove_circle_outline_rounded,
-                                    enabled: !playback.strictMix,
+                                    enabled: canEditQueue,
                                   ),
                                 ],
                                 onSelected: (action) async {
@@ -511,7 +514,7 @@ class _QueuePageState extends State<_QueuePage> {
                                   }
                                 },
                               ),
-                              if (!shuffle && !busy && !playback.strictMix)
+                              if (!shuffle && canEditQueue)
                                 ReorderableDragStartListener(
                                   index: position,
                                   child: const Tooltip(

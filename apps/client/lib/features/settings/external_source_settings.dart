@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../../services/external_sources.dart';
 import '../../services/music_provider.dart';
 import '../../widgets/glass_surface.dart';
+import '../search/bandcamp_link_action.dart';
 import '../sources/source_verification_flow.dart';
 
 class MornyeSourceSettings extends StatefulWidget {
@@ -93,9 +94,24 @@ class _MornyeSourceSettingsState extends State<MornyeSourceSettings> {
           ),
           const SizedBox(height: 8),
           const Text(
-            'Search songs or paste a public playlist link. Play here, then send songs to your remote folder. Keep lossy audio in its original quality; convert lossless audio to MP3 320.',
+            'Search songs or paste a public playlist link. Sources that offer downloads can send songs to your remote folder.',
           ),
           const SizedBox(height: 16),
+          if (sources.extensions.any((e) => e.installed && e.id != 'bandcamp'))
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                icon: const AppIcon(Icons.refresh),
+                onPressed: disabled || sources.checkingUpdates
+                    ? null
+                    : sources.checkUpdates,
+                label: Text(
+                  sources.checkingUpdates
+                      ? 'Checking for updates…'
+                      : 'Check for updates',
+                ),
+              ),
+            ),
           for (final extension in sources.extensions) ...[
             GlassSurface(
               radius: 24,
@@ -107,7 +123,11 @@ class _MornyeSourceSettingsState extends State<MornyeSourceSettings> {
                       contentPadding: EdgeInsets.zero,
                       title: Text(extension.name),
                       subtitle: Text(
-                        '${extension.audio ? 'Catalog, playback and downloads' : 'Catalog · uses your chosen audio source'}\n${extension.version}',
+                        '${extension.id == 'bandcamp'
+                            ? 'Collection search and playback'
+                            : extension.audio
+                            ? 'Catalog, playback and downloads'
+                            : 'Catalog · uses your chosen audio source'}\n${extension.installed ? 'Installed ' : ''}${extension.version}${sources.updateStatus[extension.id] == null ? '' : '\n${sources.updateStatus[extension.id]}'}',
                       ),
                       trailing: extension.installed
                           ? Switch.adaptive(
@@ -138,6 +158,13 @@ class _MornyeSourceSettingsState extends State<MornyeSourceSettings> {
                         padding: EdgeInsets.only(bottom: 8),
                         child: Text(
                           'Public uploads, remixes and sets. Imports keep the source audio quality and use your saved folder.',
+                        ),
+                      ),
+                    if (extension.id == 'bandcamp')
+                      const Padding(
+                        padding: EdgeInsets.only(bottom: 8),
+                        child: Text(
+                          'Connect your Fan collection in Configure. Public links open the Bandcamp player.',
                         ),
                       ),
                     if (extension.installed && extension.enabled)
@@ -209,7 +236,7 @@ class _MornyeSourceSettingsState extends State<MornyeSourceSettings> {
               initialValue: sources.audioProvider,
               decoration: const InputDecoration(
                 labelText: 'Audio source for Spotify',
-                helperText: 'Playback tries this source first, then other enabled audio sources.',
+                helperText: 'Auto quality tries this source first, then other enabled audio sources.',
                 helperMaxLines: 3,
               ),
               items: [
@@ -224,6 +251,30 @@ class _MornyeSourceSettingsState extends State<MornyeSourceSettings> {
                       }
                     },
             ),
+          if (sources.enabled.any((e) => e.audio)) ...[
+            const SizedBox(height: 16),
+            DropdownButtonFormField<StreamingQuality>(
+              key: ValueKey(sources.streamingQuality),
+              initialValue: sources.streamingQuality,
+              isExpanded: true,
+              decoration: const InputDecoration(
+                labelText: 'Preferred streaming quality',
+                helperText: 'Try an exact recording at this quality before playback. Use available audio if no match is found.',
+                helperMaxLines: 5,
+              ),
+              items: [
+                for (final q in StreamingQuality.values)
+                  DropdownMenuItem(value: q, child: Text(q.label)),
+              ],
+              onChanged: disabled
+                  ? null
+                  : (q) {
+                      if (q != null) {
+                        _run('quality', () => sources.choose(quality: q));
+                      }
+                    },
+            ),
+          ],
           if (message ?? sources.error case final String error)
             Padding(
               padding: const EdgeInsets.only(top: 12),
@@ -271,6 +322,18 @@ class _ProviderSettingsState extends State<_ProviderSettings> {
       padding: const EdgeInsets.all(20),
       children: [
         const Text('Provider settings are stored securely on this device.'),
+        if (widget.extension.id == 'bandcamp')
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: () => openBandcampPage(
+                context,
+                Uri.https('bandcamp.com', '/settings', {'pane': 'fan'}),
+              ),
+              icon: const AppIcon(Icons.open_in_new_rounded),
+              label: const Text('Open Bandcamp Fan Settings'),
+            ),
+          ),
         const SizedBox(height: 20),
         for (final field in widget.fields)
           if (field['type'] == 'boolean')

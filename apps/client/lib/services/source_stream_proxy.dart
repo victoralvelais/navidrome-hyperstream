@@ -35,6 +35,11 @@ class SourceStreamProxy {
   SourceException? failureFor(SourceReference track) =>
       _failures[track.identity];
   var _media = <String, Future<SourceStreamMedia>>{};
+  var _cameraSelections =
+      <
+        String,
+        ({String key, Future<SourceStreamMedia> entry, SourceStreamMedia media})
+      >{};
   _StagedPlayback? _staged;
   // A later byte range must use the same recording and encoding, even if
   // our small media cache has since evicted this track's URL.
@@ -241,6 +246,7 @@ class SourceStreamProxy {
     // must never remove a replacement stream or overwrite its error state.
     final closed = _closed;
     final cache = _media;
+    final selections = _cameraSelections;
     final pins = _pinned;
     final clients = _clients;
     var client = _client()..connectionTimeout = const Duration(seconds: 30);
@@ -253,11 +259,28 @@ class SourceStreamProxy {
     final watch = Stopwatch()..start();
     var stage = PlaybackStage.resolve;
     var servingAudio = false;
+    final purpose = request.headers['x-hyperstream-camera-source'];
+    final camera = purpose?.singleOrNull == '1';
     bool currentFailure() =>
+        !camera &&
         !closed.isCompleted &&
         !servingAudio &&
         (activeTrack == null ||
             readyVersions[activeTrack.identity] == readyVersionAtStart);
+    void recordSelection(Future<SourceStreamMedia>? entry) {
+      final media = usedMedia;
+      final key = id;
+      final track = activeTrack;
+      if (!closed.isCompleted &&
+          key != null &&
+          track != null &&
+          media != null &&
+          entry != null &&
+          identical(cache[key], entry)) {
+        selections[track.identity] = (key: key, entry: entry, media: media);
+      }
+    }
+
     void ready() {
       servingAudio = true;
       if (!closed.isCompleted) {
@@ -324,6 +347,27 @@ class SourceStreamProxy {
         request.response.statusCode = HttpStatus.notFound;
         return;
       }
+      if (camera) {
+        if (request.method != 'GET' ||
+            !track.allowsDownload ||
+            !sources.has(track.sourceId.replaceFirst('mornye:', ''))) {
+          request.response.statusCode = HttpStatus.forbidden;
+          return;
+        }
+        client.autoUncompress = false;
+        final selected = selections[track.identity];
+        if (selected == null ||
+            !identical(cache[selected.key], selected.entry) ||
+            !identical(await selected.entry, selected.media) ||
+            !identical(cache[selected.key], selected.entry) ||
+            selections[track.identity] != selected ||
+            closed.isCompleted) {
+          request.response.statusCode = HttpStatus.serviceUnavailable;
+          return;
+        }
+        await _serveCamera(request, client, selected.media);
+        return;
+      }
       activeTrack = track;
       readyVersionAtStart = readyVersions[track.identity];
       id = _mediaKey(track);
@@ -342,6 +386,7 @@ class SourceStreamProxy {
         usedMedia = media;
       }
       final spotify = track.sourceId == 'mornye:spotify-web';
+      final canFallback = media.session?.canFallback == true;
       var deadline = const Duration(seconds: 60);
       final budget = media.session?.remainingBudget;
       if (!media.audioStarted &&
@@ -354,33 +399,53 @@ class SourceStreamProxy {
         final currentEntry = cache[id];
         usedMedia = media;
         if (media.file case final file?) {
-          await _serveFile(request, file.file, onReady: ready);
+          await _serveFile(
+            request,
+            file.file,
+            onReady: ready,
+            onAudio: () => recordSelection(currentEntry),
+          );
           break;
         }
 
         HttpClientResponse upstream;
         try {
           final remaining = deadline - watch.elapsed;
-          if (spotify && remaining <= Duration.zero) {
+          if (canFallback && remaining <= Duration.zero) {
             throw TimeoutException('Audio connection timed out');
           }
-          final openTimeout = remaining < const Duration(seconds: 20)
-              ? remaining
-              : const Duration(seconds: 20);
+          const maxOpen = Duration(seconds: 12);
+          final openTimeout = remaining < maxOpen ? remaining : maxOpen;
           final connection = _open(client, request, media);
-          upstream = await (spotify
+          upstream = await (canFallback
               ? connection.timeout(openTimeout)
               : connection);
           if (closed.isCompleted) return;
           final status = upstream.statusCode;
           if (![200, 206, 416].contains(status)) {
-            await upstream.drain<void>().timeout(
-              spotify ? deadline - watch.elapsed : const Duration(seconds: 30),
-            );
-            if (closed.isCompleted) return;
-            if ((!spotify || media.audioStarted) &&
+            final facts = PlaybackFailureFacts.read('HTTP $status');
+            final canRefresh =
                 !refreshedAccess &&
-                [401, 403].contains(status)) {
+                [401, 403].contains(status) &&
+                (!canFallback ||
+                    media.audioStarted ||
+                    (!spotify && media.sourceId == track.sourceId));
+            final canPrepare =
+                !media.audioStarted &&
+                media.prepare != null &&
+                (!canFallback ||
+                    facts.allowsAudioFallback && facts.sourceCooldown == null);
+            // Failed responses carry no audio. Keep their status even if they
+            // never finish sending a body before we close the connection.
+            if (!canFallback || canRefresh || canPrepare) {
+              await upstream.drain<void>().timeout(
+                canFallback
+                    ? deadline - watch.elapsed
+                    : const Duration(seconds: 30),
+              );
+            }
+            if (closed.isCompleted) return;
+            if (canRefresh) {
               refreshedAccess = true;
               media = await _resolve(
                 id,
@@ -391,12 +456,11 @@ class SourceStreamProxy {
               );
               continue;
             }
-            final facts = PlaybackFailureFacts.read('HTTP $status');
-            if (!media.audioStarted &&
-                media.prepare != null &&
-                (!spotify || facts.allowsAudioFallback)) {
+            if (canPrepare) {
               final session = media.session;
-              if (spotify) session?.limitRemainingTo(deadline - watch.elapsed);
+              if (canFallback) {
+                session?.limitRemainingTo(deadline - watch.elapsed);
+              }
               final prepared = media.prepared ??= media.prepare!().then(
                 (file) => SourceStreamMedia(file: file, session: session),
               );
@@ -429,8 +493,7 @@ class SourceStreamProxy {
           final session = media.session;
           if (media.audioStarted ||
               session == null ||
-              (!session.canFallback && media.alternate == null) ||
-              watch.elapsed >= deadline) {
+              (!session.canFallback && media.alternate == null)) {
             rethrow;
           }
           // Close this candidate's outstanding redirect/read before advancing.
@@ -467,18 +530,16 @@ class SourceStreamProxy {
         }
         request.response.statusCode = upstream.statusCode;
         ready();
-        for (final name in [
-          HttpHeaders.contentTypeHeader,
-          HttpHeaders.contentLengthHeader,
-          HttpHeaders.contentRangeHeader,
-          HttpHeaders.acceptRangesHeader,
-        ]) {
-          final value = upstream.headers.value(name);
-          if (value != null) request.response.headers.set(name, value);
-        }
+        _forwardStreamHeaders(upstream, request.response);
         if (request.method == 'GET') {
+          final audio = upstream.timeout(const Duration(seconds: 60));
           await request.response.addStream(
-            upstream.timeout(const Duration(seconds: 60)),
+            upstream.statusCode == 416
+                ? audio
+                : _observeFirstBytes(
+                    audio,
+                    () => recordSelection(currentEntry),
+                  ),
           );
         } else {
           await upstream.drain<void>();
@@ -553,23 +614,81 @@ class SourceStreamProxy {
       }
       // Bound prepared media retained for seeks; unused temporary files are
       // removed as the listener moves through the queue.
-      if (cache.length > 4) {
+      if (!camera && cache.length > 4) {
         final key = cache.keys.first;
         final old = cache.remove(key)!;
+        selections.removeWhere((_, selection) => selection.key == key);
         try {
           await (await old).file?.dispose();
         } on Object {
           /* Still open. */
         }
       }
+      if (!camera) {
+        selections.removeWhere(
+          (_, selection) => !identical(cache[selection.key], selection.entry),
+        );
+      }
+    }
+  }
+
+  // Camera export reads the selected recording without refreshing, rematching
+  // or preparing a different stream in the active playback session.
+  Future<void> _serveCamera(
+    HttpRequest request,
+    HttpClient client,
+    SourceStreamMedia media,
+  ) async {
+    final provider = media.file?.sourceId ?? media.sourceId;
+    if (media.sourceId == bandcampSourceId ||
+        media.file?.sourceId == bandcampSourceId ||
+        (provider != null &&
+            !sources.has(provider.replaceFirst('mornye:', '')))) {
+      request.response.statusCode = HttpStatus.forbidden;
+      return;
+    }
+    if (media.file case final file?) {
+      await _serveFile(request, file.file);
+      return;
+    }
+    final upstream = await _open(client, request, media, reportFailures: false);
+    if (![200, 206, 416].contains(upstream.statusCode)) {
+      request.response.statusCode = HttpStatus.badGateway;
+      return;
+    }
+    request.response.statusCode = upstream.statusCode;
+    _forwardStreamHeaders(upstream, request.response);
+    // The native downloader can verify byte counts only for the identity body.
+    final encoding = upstream.headers.value(HttpHeaders.contentEncodingHeader);
+    if (encoding != null) {
+      request.response.headers.set(HttpHeaders.contentEncodingHeader, encoding);
+    }
+    await request.response.addStream(
+      upstream.timeout(const Duration(seconds: 60)),
+    );
+  }
+
+  static void _forwardStreamHeaders(
+    HttpClientResponse upstream,
+    HttpResponse response,
+  ) {
+    for (final name in [
+      HttpHeaders.contentTypeHeader,
+      HttpHeaders.contentLengthHeader,
+      HttpHeaders.contentRangeHeader,
+      HttpHeaders.acceptRangesHeader,
+    ]) {
+      final value = upstream.headers.value(name);
+      if (value != null) response.headers.set(name, value);
     }
   }
 
   Future<HttpClientResponse> _open(
     HttpClient client,
     HttpRequest incoming,
-    SourceStreamMedia media,
-  ) async {
+    SourceStreamMedia media, {
+    bool reportFailures = true,
+  }) async {
     var uri = media.uri!;
     for (var redirects = 0; redirects <= 5; redirects++) {
       final outgoing = await client.openUrl(incoming.method, uri);
@@ -594,7 +713,9 @@ class SourceStreamProxy {
         const Duration(seconds: 30),
       );
       // Range probes beyond EOF are a normal part of native player loading.
-      if (response.statusCode >= 400 && response.statusCode != 416) {
+      if (reportFailures &&
+          response.statusCode >= 400 &&
+          response.statusCode != 416) {
         sources.diagnostics.record(
           stage: PlaybackStage.transport,
           outcome: PlaybackOutcome.failed,
@@ -613,6 +734,10 @@ class SourceStreamProxy {
           target.scheme != 'https' ||
           target.host.isEmpty ||
           target.userInfo.isNotEmpty ||
+          (media.sourceId == bandcampSourceId &&
+              (target.port != 443 ||
+                  (target.host != 'bandcamp.com' &&
+                      !target.host.endsWith('.bcbits.com')))) ||
           InternetAddress.tryParse(target.host) != null ||
           target.host == 'localhost') {
         throw const SourceException(
@@ -624,10 +749,25 @@ class SourceStreamProxy {
     throw const SourceException('This source redirected too many times.');
   }
 
+  static Stream<List<int>> _observeFirstBytes(
+    Stream<List<int>> bytes,
+    void Function() onAudio,
+  ) {
+    var started = false;
+    return bytes.map((chunk) {
+      if (!started && chunk.isNotEmpty) {
+        started = true;
+        onAudio();
+      }
+      return chunk;
+    });
+  }
+
   static Future<void> _serveFile(
     HttpRequest request,
     File file, {
     void Function()? onReady,
+    void Function()? onAudio,
   }) async {
     final size = await file.length();
     if (size == 0) {
@@ -658,7 +798,10 @@ class SourceStreamProxy {
     request.response.headers.set('Accept-Ranges', 'bytes');
     request.response.contentLength = end - start + 1;
     if (request.method == 'GET') {
-      await request.response.addStream(file.openRead(start, end + 1));
+      final audio = file.openRead(start, end + 1);
+      await request.response.addStream(
+        onAudio == null ? audio : _observeFirstBytes(audio, onAudio),
+      );
     }
   }
 
@@ -679,6 +822,7 @@ class SourceStreamProxy {
     _server = null;
     final pending = List.of(_media.values);
     _media = {};
+    _cameraSelections = {};
     _pinned = {};
     for (final client in _clients) {
       client.close(force: true);

@@ -37,6 +37,123 @@ void main() {
     ];
   });
   tearDown(() => sources.dispose());
+  test('camera reads the selected stream without affecting playback', () async {
+    final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => upstream.close(force: true));
+    const purpose = 'X-Hyperstream-Camera-Source';
+    final upstreamPurpose = <String?>[];
+    var status = HttpStatus.ok;
+    upstream.listen((request) async {
+      upstreamPurpose.add(request.headers.value(purpose));
+      request.response.statusCode = status;
+      if (status == HttpStatus.partialContent) {
+        request.response.headers.set('Content-Range', 'bytes 0-2/3');
+      }
+      if (status < 400) request.response.add([1, 2, 3]);
+      await request.response.close();
+    });
+    var resolves = 0;
+    var published = 0;
+    const alternate = SourceReference(
+      sourceId: 'mornye:tidal-web',
+      trackId: 'matched-to-bandcamp',
+    );
+    final proxy = SourceStreamProxy(
+      sources,
+      resolve: (requested) async {
+        resolves++;
+        return SourceStreamMedia(
+          uri: Uri.parse('http://127.0.0.1:${upstream.port}/song'),
+          sourceId: requested == alternate ? bandcampSourceId : null,
+        );
+      },
+      onMedia: (_, _) => published++,
+    );
+    addTearDown(proxy.close);
+    await proxy.start();
+    final uri = proxy.uri(track);
+    expect((await http.get(uri, headers: {purpose: '1'})).statusCode, 503);
+    expect(resolves, 0);
+    expect((await http.get(uri)).bodyBytes, [1, 2, 3]);
+    expect(published, 1);
+
+    status = HttpStatus.notFound;
+    expect((await http.get(uri, headers: {purpose: '1'})).statusCode, 502);
+    expect(proxy.failureFor(track), isNull);
+    expect(sources.issue.value, isNull);
+    status = HttpStatus.partialContent;
+    final response = await http.get(uri, headers: {purpose: '1'});
+    expect(response.statusCode, 206);
+    expect(response.headers['content-range'], 'bytes 0-2/3');
+    expect(response.bodyBytes, [1, 2, 3]);
+    expect(published, 1);
+    expect(resolves, 1);
+    expect(upstreamPurpose, [null, null, null]);
+
+    final restricted = proxy.uri(
+      const SourceReference(sourceId: bandcampSourceId, trackId: '123'),
+    );
+    expect(
+      (await http.get(restricted, headers: {purpose: '1'})).statusCode,
+      403,
+    );
+    final alternateUri = proxy.uri(alternate);
+    expect((await http.get(alternateUri)).bodyBytes, [1, 2, 3]);
+    expect(
+      (await http.get(alternateUri, headers: {purpose: '1'})).statusCode,
+      403,
+    );
+  });
+
+  test('camera retains the played stream across source revisions', () async {
+    final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => upstream.close(force: true));
+    upstream.listen((request) async {
+      if (request.method == 'GET') {
+        request.response.add([int.parse(request.uri.pathSegments.single)]);
+      }
+      await request.response.close();
+    });
+    var resolves = 0;
+    final proxy = SourceStreamProxy(
+      sources,
+      resolve: (_) async => SourceStreamMedia(
+        uri: Uri.parse('http://127.0.0.1:${upstream.port}/${++resolves}'),
+      ),
+    );
+    addTearDown(proxy.close);
+    await proxy.start();
+    const camera = {'X-Hyperstream-Camera-Source': '1'};
+    final uri = proxy.uri(track);
+    expect((await http.head(uri)).statusCode, 200);
+    expect((await http.get(uri, headers: camera)).statusCode, 503);
+    expect((await http.get(uri)).bodyBytes, [1]);
+
+    sources.revision++;
+    expect((await http.get(uri, headers: camera)).bodyBytes, [1]);
+    expect(resolves, 1);
+    expect((await http.head(uri)).statusCode, 200);
+    expect((await http.get(uri, headers: camera)).bodyBytes, [1]);
+    expect(resolves, 2);
+    expect((await http.get(uri)).bodyBytes, [2]);
+    expect((await http.get(uri, headers: camera)).bodyBytes, [2]);
+    expect(resolves, 2);
+
+    for (var index = 3; index <= 6; index++) {
+      final other = proxy.uri(
+        SourceReference(sourceId: track.sourceId, trackId: 'tidal:$index'),
+      );
+      expect((await http.get(other)).bodyBytes, [index]);
+    }
+    expect((await http.get(uri, headers: camera)).statusCode, 503);
+    expect(resolves, 6);
+
+    await proxy.restart();
+    final restarted = proxy.uri(track);
+    expect((await http.get(restarted, headers: camera)).statusCode, 503);
+    expect(resolves, 6);
+  });
+
   test('Spotify preflight hands resolved audio to the native player', () async {
     final choices = <String, String>{};
     final spotifySources =
@@ -100,17 +217,20 @@ void main() {
     expect(resolvedWith, ['qobuz-web', 'tidal-web']);
   });
 
-  for (final (firstGetSucceeded, expired) in [
-    (false, false),
-    (true, false),
-    (true, true),
+  for (final (firstGetSucceeded, status) in [
+    (false, 404),
+    (false, 429),
+    (true, 404),
+    (true, 429),
+    (true, 403),
   ]) {
+    final expired = status == 403;
     test(
       expired
           ? 'Spotify refreshes an expired URL without rematching the playing song'
           : firstGetSucceeded
-          ? 'Spotify stays on the stream that served the first audio bytes'
-          : 'Spotify native range falls back after successful HEAD and Qobuz 404',
+          ? 'Spotify stays on the stream that served the first audio bytes after HTTP $status'
+          : 'Spotify native range falls back after successful HEAD and Qobuz $status',
       () async {
         final spotifySources = _SpotifySources();
         addTearDown(spotifySources.dispose);
@@ -121,7 +241,7 @@ void main() {
           streams.add(request.uri.path);
           if (request.uri.path == '/qobuz-web') {
             if (request.headers.value('Range') != null) {
-              request.response.statusCode = expired ? 403 : 404;
+              request.response.statusCode = status;
             } else if (request.method == 'GET') {
               request.response.add([0, 1, 2, 3]);
             }
@@ -181,6 +301,49 @@ void main() {
       },
     );
   }
+
+  test(
+    'direct track pins the ISRC-confirmed alternate after audio starts',
+    () async {
+      final spotifySources = _SpotifySources();
+      addTearDown(spotifySources.dispose);
+      final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => upstream.close(force: true));
+      final streams = <String>[];
+      upstream.listen((request) async {
+        final path = request.uri.path;
+        streams.add(path);
+        if (path == '/qobuz-web' || request.headers.value('Range') != null) {
+          request.response.statusCode = 429;
+        } else {
+          request.response.add([1, 2, 3]);
+        }
+        await request.response.close();
+      });
+      final proxy = SourceStreamProxy(
+        spotifySources,
+        client: () => _MappedClient(upstream.port),
+      );
+      addTearDown(proxy.close);
+      await proxy.start();
+      const track = SourceReference(
+        sourceId: 'mornye:qobuz-web',
+        trackId: 'direct-qobuz-id',
+        isrc: 'USABC2412345',
+      );
+      final uri = proxy.uri(track);
+      expect((await http.get(uri)).bodyBytes, [1, 2, 3]);
+      final range = await http.get(uri, headers: {'Range': 'bytes=1-2'});
+      expect(range.statusCode, 502);
+      expect(streams, ['/qobuz-web', '/tidal-web', '/tidal-web']);
+      expect(spotifySources.calls, [
+        ('qobuz-web', 'hyperstreamResolve'),
+        ('tidal-web', 'checkAvailability'),
+        ('tidal-web', 'getTrack'),
+        ('tidal-web', 'hyperstreamResolve'),
+      ]);
+    },
+  );
 
   test('cancelling unclaimed preflight cancels resolution and allows a fresh retry', () async {
     final abort = Completer<void>();
@@ -884,9 +1047,10 @@ class _SpotifySources extends MornyeSources {
     calls.add((id, method));
     return switch (method) {
       'getTrack' => {
-        'id': _spotifyTrack.trackId,
+        'id': id == 'spotify-web' ? _spotifyTrack.trackId : '$id-match',
         'name': 'Song',
         'artists': 'Artist',
+        if (id != 'spotify-web') 'isrc': 'USABC2412345',
       },
       'checkAvailability' => {'available': true, 'track_id': '$id-match'},
       'hyperstreamResolve' => {

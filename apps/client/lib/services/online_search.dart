@@ -3,15 +3,21 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../models/library.dart';
+import '../models/source_reference.dart';
 import 'external_sources.dart';
 import 'music_link.dart';
 import 'music_provider.dart';
 import 'music_sources.dart';
 
 class OnlineSearchIssue {
-  const OnlineSearchIssue(this.source, {this.verificationProvider});
+  const OnlineSearchIssue(
+    this.source, {
+    this.verificationProvider,
+    this.message,
+  });
   final OnlineSource source;
   final String? verificationProvider;
+  final String? message;
 }
 
 /// One query owns its transports, cancellation and deadlines. Each completion
@@ -34,6 +40,7 @@ class OnlineSearch extends ChangeNotifier {
   String? error;
   List<Track> tracks = const [];
   List<SourceAlbum> albums = const [];
+  List<SourceArtist> artists = const [];
   List<OnlineSearchIssue> get issues =>
       _issues.values.toList()
         ..sort((a, b) => a.source.name.compareTo(b.source.name));
@@ -123,6 +130,9 @@ class OnlineSearch extends ChangeNotifier {
           verificationProvider: failure is ProviderVerificationRequired
               ? failure.providerId
               : null,
+          message: target.id == bandcampSourceId && failure is SourceException
+              ? failure.message
+              : null,
         );
       }
     } finally {
@@ -191,8 +201,57 @@ class OnlineSearch extends ChangeNotifier {
               '${b.$1.sourceId}/${b.$1.id}',
             );
     });
-    tracks = List.unmodifiable(songRows.map((r) => r.$1));
+    final ranked = songRows.map((r) => r.$1);
+    tracks = List.unmodifiable(
+      sources.searchSource == null && PastedLink.parse(query) == null
+          ? groupRecordings(ranked)
+          : ranked,
+    );
     albums = List.unmodifiable(albumRows.map((r) => r.$1));
+    final seenArtists = <String>{};
+    artists = List.unmodifiable([
+      for (final result in _results.entries)
+        for (final artist in result.value.artists)
+          if (artist.sourceId == result.key &&
+              seenArtists.add('${artist.sourceId}/${artist.id}'))
+            artist,
+    ]);
+  }
+
+  static Iterable<Track> groupRecordings(Iterable<Track> ranked) sync* {
+    final byCode = <String, List<SourceReference>>{};
+    for (final track in ranked) {
+      final source = track.source;
+      final code = recordingCode(source?.isrc);
+      if (source != null && code != null && source.available) {
+        (byCode[code] ??= []).add(source);
+      }
+    }
+    final emitted = <String>{};
+    for (final track in ranked) {
+      final source = track.source;
+      final code = recordingCode(source?.isrc);
+      final rows = byCode[code];
+      if (source == null ||
+          !source.available ||
+          code == null ||
+          rows == null ||
+          rows.length < 2 ||
+          rows.map((r) => r.sourceId).toSet().length != rows.length ||
+          !rows.every(
+            (r) => rows.every(
+              (s) => sameCatalogRecording(r.catalogMetadata, s.catalogMetadata),
+            ),
+          )) {
+        yield track;
+      } else if (emitted.add(code)) {
+        yield track.withActivity(
+          recording: source.withAlternates(
+            rows.where((r) => r != source).toList(),
+          ),
+        );
+      }
+    }
   }
 
   static final _words = RegExp(r'[\p{L}\p{N}]+', unicode: true);

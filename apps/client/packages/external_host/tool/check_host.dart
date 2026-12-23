@@ -13,7 +13,20 @@ Future<void> main() async {
     'key': base64Encode(List<int>.filled(32, 9)),
   });
   final catalog = await callMornye({'op': 'list'}) as List;
-  if (catalog.length != 5 || catalog.any((e) => e['installed'] != false)) {
+  const providers = {
+    'spotify-web': '1.10.9',
+    'qobuz-web': '1.2.31',
+    'tidal-web': '1.2.23',
+    'soundcloud': '1.0.16',
+    'ytmusic-spotiflac': '2.4.10',
+    'bandcamp': '1.0.0',
+    'amazon': '2.3.24',
+    'deezer': '1.3.13',
+  };
+  if (catalog.length != providers.length ||
+      catalog.any(
+        (e) => providers[e['id']] != e['version'] || e['installed'] != false,
+      )) {
     throw StateError('Unexpected native provider catalog');
   }
   try {

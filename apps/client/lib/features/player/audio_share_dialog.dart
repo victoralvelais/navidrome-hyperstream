@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../models/library.dart';
+import '../../models/source_reference.dart';
 import '../../services/audio_file_share.dart';
 import '../../services/music_provider.dart';
 import '../../services/music_sources.dart';
@@ -52,6 +53,9 @@ Future<void> shareSourceAudioFile(
 }) async {
   final reference = track.source;
   if (reference == null) return shareAudioFile(context, client, track);
+  if (!reference.allowsDownload) {
+    throw const NavidromeException(bandcampStreamOnlyMessage);
+  }
   if (!reference.available) {
     throw const NavidromeException(
       'This recording is unavailable from its source, so there is no audio file to share.',

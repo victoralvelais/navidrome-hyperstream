@@ -6,7 +6,7 @@ import '../models/library.dart';
 import '../models/source_reference.dart';
 import 'music_provider.dart';
 
-enum MusicLinkKind { track, album, playlist }
+enum MusicLinkKind { track, album, playlist, artist }
 
 /// Text pasted into a search field that is a URL rather than a query. URLs
 /// never reach Navidrome or unrelated sources as search text.
@@ -38,7 +38,8 @@ sealed class PastedLink {
     final bare =
         uri != null &&
         !uri.hasScheme &&
-        RegExp(r'^[A-Za-z0-9.-]+\.[A-Za-z]{2,}/').hasMatch(value);
+        (RegExp(r'^[A-Za-z0-9.-]+\.[A-Za-z]{2,}/').hasMatch(value) ||
+            _bandcampArtistHost.hasMatch(value.toLowerCase()));
     if (bare) uri = Uri.tryParse('https://$value');
     if (uri == null || !const {'http', 'https'}.contains(uri.scheme)) {
       return null;
@@ -50,7 +51,7 @@ sealed class PastedLink {
     if (bare && provider == null) return null;
     if (provider == null) {
       return const UnsupportedLink(
-        'No matching music source for this link. Paste a Spotify, Qobuz, Tidal, SoundCloud, YouTube or Monochrome link.',
+        'No matching music source for this link. Paste a public music link from a supported service.',
       );
     }
     if (uri.scheme != 'https' ||
@@ -67,7 +68,10 @@ sealed class PastedLink {
         'spotify-web' => _spotify(uri),
         'tidal-web' => _tidal(uri),
         'qobuz-web' => _qobuz(uri),
+        'amazon' => _amazon(uri),
+        'deezer' => _deezer(uri),
         'soundcloud' => _soundcloud(uri),
+        'bandcamp' => _bandcamp(uri),
         'monochrome' => _monochrome(uri),
         _ => _youtube(uri),
       };
@@ -80,7 +84,10 @@ sealed class PastedLink {
     'spotify-web',
     'qobuz-web',
     'tidal-web',
+    'amazon',
+    'deezer',
     'soundcloud',
+    'bandcamp',
     'ytmusic-spotiflac',
   ];
 
@@ -98,6 +105,22 @@ sealed class PastedLink {
     'www.qobuz.com' ||
     'open.qobuz.com' ||
     'play.qobuz.com' => 'qobuz-web',
+    'music.amazon.com' ||
+    'music.amazon.co' ||
+    'music.amazon.de' ||
+    'music.amazon.co.uk' ||
+    'music.amazon.co.jp' ||
+    'music.amazon.fr' ||
+    'music.amazon.it' ||
+    'music.amazon.es' ||
+    'music.amazon.in' ||
+    'music.amazon.com.br' ||
+    'music.amazon.com.mx' ||
+    'music.amazon.com.au' => 'amazon',
+    'deezer.com' ||
+    'www.deezer.com' ||
+    'deezer.page.link' ||
+    'link.deezer.com' => 'deezer',
     'soundcloud.com' ||
     'www.soundcloud.com' ||
     'm.soundcloud.com' ||
@@ -114,8 +137,14 @@ sealed class PastedLink {
     'monochrome.tf' ||
     'www.monochrome.tf' ||
     'tracks.monochrome.st' => 'monochrome',
+    'bandcamp.com' => 'bandcamp',
+    _ when _bandcampArtistHost.hasMatch(host) => 'bandcamp',
     _ => null,
   };
+
+  static final _bandcampArtistHost = RegExp(
+    r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.bandcamp\.com$',
+  );
 
   static String _name(String provider) => provider == 'monochrome'
       ? 'Monochrome'
@@ -123,6 +152,7 @@ sealed class PastedLink {
 
   static String _hint(String provider) => switch (provider) {
     'soundcloud' => 'Paste a public SoundCloud song, album or playlist link.',
+    'bandcamp' => 'Paste a public Bandcamp artist, song or album link.',
     'monochrome' => 'Paste a Monochrome album link.',
     'ytmusic-spotiflac' =>
       'Paste a YouTube video, public playlist or YouTube Music album link.',
@@ -220,6 +250,75 @@ sealed class PastedLink {
     );
   }
 
+  static PastedLink _amazon(Uri uri) {
+    final path = _path(uri);
+    if (path.length != 2) throw const FormatException();
+    final kind = _kind(path.first);
+    final id = path.last;
+    final asin = RegExp(r'^[A-Z0-9]{10}$');
+    if (kind == MusicLinkKind.playlist
+        ? !_token.hasMatch(id)
+        : !asin.hasMatch(id)) {
+      throw const FormatException();
+    }
+    // Preserve the regional storefront and the selected song on an album.
+    final selected = uri.queryParametersAll.entries
+        .where((e) => e.key.toLowerCase() == 'trackasin')
+        .expand((e) => e.value)
+        .toList();
+    if (selected.isNotEmpty &&
+        (kind != MusicLinkKind.album ||
+            selected.length != 1 ||
+            !asin.hasMatch(selected.single))) {
+      throw const FormatException();
+    }
+    final track = selected.firstOrNull;
+    return MusicLink._(
+      'amazon',
+      Uri.https(
+        uri.host,
+        '/${kind.name}s/$id',
+        track == null ? null : {'trackAsin': track},
+      ),
+      track == null ? kind : MusicLinkKind.track,
+      track ?? id,
+      resolvedByProvider: true,
+    );
+  }
+
+  static PastedLink _deezer(Uri uri) {
+    final path = _path(uri);
+    if (const {'link.deezer.com', 'deezer.page.link'}.contains(uri.host)) {
+      if (path.isEmpty ||
+          path.length > 2 ||
+          (path.length == 2 && path.first != 's') ||
+          !_token.hasMatch(path.last)) {
+        throw const FormatException();
+      }
+      return MusicLink._(
+        'deezer',
+        Uri.https(uri.host, '/${path.join('/')}'),
+        null,
+        null,
+        shortLink: true,
+      );
+    }
+    if (path.length == 3 &&
+        RegExp(r'^[a-z]{2}(?:-[a-z]{2})?$').hasMatch(path.first)) {
+      path.removeAt(0);
+    }
+    if (path.length != 2 || !RegExp(r'^\d{1,20}$').hasMatch(path.last)) {
+      throw const FormatException();
+    }
+    final kind = _kind(path.first);
+    return MusicLink._(
+      'deezer',
+      Uri.https('www.deezer.com', '/${kind.name}/${path.last}'),
+      kind,
+      path.last,
+    );
+  }
+
   static PastedLink _soundcloud(Uri uri) {
     final path = _path(uri);
     final short = uri.host == 'on.soundcloud.com';
@@ -253,6 +352,39 @@ sealed class PastedLink {
       resolvedByProvider: true,
       // on.soundcloud.com expands to a canonical link before resolution.
       shortLink: short,
+    );
+  }
+
+  static PastedLink _bandcamp(Uri uri) {
+    if (!_bandcampArtistHost.hasMatch(uri.host) ||
+        const {
+          'www.bandcamp.com',
+          'daily.bandcamp.com',
+          'blog.bandcamp.com',
+          'get.bandcamp.com',
+        }.contains(uri.host)) {
+      throw const FormatException();
+    }
+    final path = _path(uri);
+    if (path.isEmpty || (path.length == 1 && path.single == 'music')) {
+      return MusicLink._(
+        'bandcamp',
+        Uri.https(uri.host, '/music'),
+        MusicLinkKind.artist,
+        null,
+      );
+    }
+    if (path.length != 2 ||
+        !const {'track', 'album'}.contains(path.first) ||
+        !_token.hasMatch(path.last)) {
+      throw const FormatException();
+    }
+    // Open the public release page and discard private or tracking parameters.
+    return MusicLink._(
+      'bandcamp',
+      Uri.https(uri.host, '/${path.first}/${path.last}'),
+      _kind(path.first),
+      null,
     );
   }
 

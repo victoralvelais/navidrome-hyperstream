@@ -26,6 +26,41 @@ SourceSearch found(List<Track> tracks) =>
     SourceSearch(tracks: tracks, albums: const []);
 
 void main() {
+  test(
+    'groups only unambiguous cross-source recordings and keeps alternate IDs',
+    () {
+      Track row(String provider, String title) {
+        final track = song(provider, '$provider-id', title);
+        return track.withActivity(
+          recording: SourceReference(
+            sourceId: provider,
+            trackId: '$provider-id',
+            isrc: 'USABC2200123',
+            catalogMetadata: (
+              title: title,
+              artist: 'Artist',
+              durationMs: 180000,
+            ),
+          ),
+        );
+      }
+
+      final a = row('mornye:soundcloud', 'Song'),
+          b = row('mornye:amazon', 'Song');
+      final grouped = OnlineSearch.groupRecordings([a, b]).single;
+      expect(grouped.id, a.id);
+      expect(grouped.source!.alternates.single.identity, b.source!.identity);
+      expect(
+        OnlineSearch.groupRecordings([
+          a,
+          b,
+          row('mornye:deezer', 'Song (Live)'),
+        ]).length,
+        3,
+      );
+      expect(OnlineSearch.groupRecordings([a, b, b]).length, 3);
+    },
+  );
   test('publishes fast results, ranks across sources, keeps versions and stable ties', () async {
     final slow = Completer<SourceSearch>();
     final spotify = FakeProvider('mornye:spotify-web', (_, _) => slow.future);

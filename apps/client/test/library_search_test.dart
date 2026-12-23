@@ -420,6 +420,63 @@ void main() {
     },
   );
 
+  testWidgets('online song shows its source count as exact matches arrive', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(320, 700));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    const recording = {
+      'id': 'recording',
+      'name': 'Shared recording',
+      'artists': 'An artist with a long name',
+      'duration_ms': 180000,
+      'isrc': 'USABC2200123',
+    };
+    final tidal = Completer<dynamic>()..complete([recording]);
+    final youtube = Completer<dynamic>();
+    final soundcloud = Completer<dynamic>();
+    final catalogs = _SearchCatalogs()
+      ..held.addAll({
+        'tidal-web': tidal,
+        'ytmusic-spotiflac': youtube,
+        'soundcloud': soundcloud,
+      });
+    final sources = _SearchMusicSources(catalogs, scope: null);
+    addTearDown(() {
+      sources.dispose();
+      catalogs.dispose();
+    });
+
+    await mount(tester, (_) async => results(), sources: sources);
+    await query(tester, 'Shared');
+    await tester.tap(find.byKey(const ValueKey('search-online-toggle')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('Shared recording'), findsOneWidget);
+    expect(find.text(recording['artists']! as String), findsOneWidget);
+    expect(find.textContaining(' sources · '), findsNothing);
+
+    youtube.complete([recording]);
+    await tester.pump();
+    expect(find.text('Shared recording'), findsOneWidget);
+    expect(find.textContaining('2 sources · '), findsOneWidget);
+    expect(find.byTooltip('2 sources: Tidal, YouTube Music'), findsOneWidget);
+
+    soundcloud.complete([recording]);
+    await tester.pumpAndSettle();
+    expect(find.text('Shared recording'), findsOneWidget);
+    expect(find.textContaining('3 sources · '), findsOneWidget);
+    const details = '3 sources: SoundCloud, Tidal, YouTube Music';
+    expect(find.byTooltip(details), findsOneWidget);
+    expect(
+      tester.widget<Text>(find.textContaining('3 sources · ')).semanticsLabel,
+      '${recording['artists']}. $details',
+    );
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
     'online failure leaves library matches usable and retry only requests online',
     (tester) async {
@@ -785,6 +842,7 @@ class _SearchCatalogs extends MornyeSources {
   Future<void> choose({
     String? catalog,
     String? audio,
+    StreamingQuality? quality,
     bool legacy = false,
   }) async {
     selected = catalog;

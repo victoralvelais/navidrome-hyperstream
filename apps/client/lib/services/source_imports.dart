@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import '../models/library.dart';
+import '../models/source_reference.dart';
 import 'audio_file_share.dart';
 import 'mp3_converter.dart';
 import 'music_provider.dart';
@@ -91,6 +92,12 @@ class SourceImports extends ChangeNotifier {
       return const RemoteTransferResult(
         success: false,
         message: 'Choose songs from an external source.',
+      );
+    }
+    if (tracks.any((track) => !track.source!.allowsDownload)) {
+      return const RemoteTransferResult(
+        success: false,
+        message: bandcampStreamOnlyMessage,
       );
     }
     if (tracks.any((track) => !track.source!.available)) {

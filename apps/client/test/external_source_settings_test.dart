@@ -58,7 +58,13 @@ void main() {
         tester.view.devicePixelRatio = 1;
         addTearDown(tester.view.resetPhysicalSize);
         addTearDown(tester.view.resetDevicePixelRatio);
-        final sources = MornyeSources();
+        final settings = <String, String>{};
+        final sources = MornyeSources(
+          read: (key) async => settings[key],
+          write: (key, value) async {
+            settings[key] = value;
+          },
+        );
         sources.extensions = [
           for (final entry in [
             ('spotify-web', 'Spotify Web', false),
@@ -99,6 +105,8 @@ void main() {
             ),
           ),
         );
+        expect(find.text('Check for updates'), findsOneWidget);
+        expect(find.textContaining('Installed 1.0.0'), findsNWidgets(4));
         expect(find.text('Spotify Web'), findsOneWidget);
         expect(find.text('Verify'), findsNWidgets(2));
         expect(find.text('Configure'), findsNWidgets(3));
@@ -108,6 +116,12 @@ void main() {
         );
         await tester.ensureVisible(find.text('Audio source for Spotify'));
         await tester.pump();
+        await tester.ensureVisible(find.text('Preferred streaming quality'));
+        await tester.tap(find.text('Auto').last);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Lossless').last);
+        await tester.pumpAndSettle();
+        expect(sources.streamingQuality, StreamingQuality.lossless);
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox());
         sources.dispose();

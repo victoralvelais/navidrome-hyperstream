@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -45,6 +47,7 @@ void main() {
     });
     diagnostics = PlaybackDiagnostics();
     sources = MornyeSources(
+      registryBytes: (_) async => throw const SocketException('offline'),
       diagnostics: diagnostics,
       directory: () async => directory,
       read: (key) async => saved[key],
@@ -141,6 +144,239 @@ void main() {
       expect(sources.extensions.single.id, 'spotify-web');
     },
   );
+
+  test('one registry request checks every installed provider including disabled sources', () async {
+    final registry = Completer<List<int>>();
+    var requests = 0;
+    String? rolledBackFrom;
+    var offline = false;
+    final installed = <String, String>{
+      for (final id in [
+        'spotify-web',
+        'qobuz-web',
+        'tidal-web',
+        'soundcloud',
+        'amazon',
+        'deezer',
+        'ytmusic-spotiflac',
+        'bandcamp',
+      ])
+        id: '1.2.3',
+    };
+    final package = utf8.encode('test package');
+    final checksum = sha256.convert(package).toString();
+    String filename(String id) => id == 'amazon' ? 'amzn' : id;
+    const base = 'https://raw.githubusercontent.com/mornyeapp/Mornye-Extension';
+    final updates = <String>[];
+    final checked = MornyeSources(
+      read: (key) async => saved[key],
+      write: (key, value) async {
+        saved[key] = value;
+      },
+      directory: () async => directory,
+      registryBytes: (uri) {
+        expect(uri.toString(), '$base/main/registry-unified.json');
+        requests++;
+        if (offline) throw const SocketException('offline');
+        return registry.future;
+      },
+      packageBytes: (uri) async {
+        expect(uri.toString(), '$base/main/extensions/spotify-web.sflx');
+        return package;
+      },
+      native: (request) async {
+        if (request['op'] == 'list') {
+          return [
+            for (final item in installed.entries)
+              {
+                'id': item.key,
+                'display_name': item.key,
+                'version': '1.2.3',
+                'installed_version': item.value,
+                if (item.key == 'spotify-web')
+                  'rolled_back_from': rolledBackFrom,
+                'installed': true,
+                'enabled': false,
+                'audio': false,
+                'sha256': checksum,
+                'download_url':
+                    '$base/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/extensions/${filename(item.key)}.sflx',
+              },
+          ];
+        }
+        if (request['op'] == 'install') {
+          final id = request['id'] as String;
+          updates.add(id);
+          expect(request['update'], {'version': '1.2.4', 'sha256': checksum});
+          installed[id] = '1.2.4';
+        }
+        return null;
+      },
+    );
+    addTearDown(checked.dispose);
+    await Directory('${directory.path}/music-extensions/downloads')
+        .create(recursive: true);
+    await checked.restore();
+    final manual = checked.checkUpdates();
+    expect(identical(manual, checked.checkUpdates()), isTrue);
+    registry.complete(
+      utf8.encode(
+        jsonEncode({
+          'version': 1,
+          'extensions': [
+            for (final id in installed.keys.where((key) => key != 'bandcamp'))
+              {
+                'id': id,
+                'version': id == 'qobuz-web'
+                    ? '1.3.0'
+                    : id == 'soundcloud'
+                    ? '1.2.3'
+                    : '1.2.4',
+                'runtime': 'javascript',
+                'sha256': checksum,
+                'min_app_version': id == 'ytmusic-spotiflac'
+                    ? '5.3.2'
+                    : '5.3.1',
+                'download_url': id == 'tidal-web'
+                    ? 'https://example.org/evil'
+                    : '$base/main/extensions/${filename(id)}.sflx',
+              },
+          ],
+        }),
+      ),
+    );
+    await manual;
+    expect(requests, 1);
+    expect(updates, ['spotify-web']);
+    expect(checked.enabled, isEmpty);
+    expect(checked.updateStatus['spotify-web'], 'Updated to 1.2.4');
+    expect(checked.updateStatus['soundcloud'], 'Up to date');
+    expect(checked.updateStatus['bandcamp'], isNull);
+    expect(checked.updateStatus['tidal-web'], contains('failed'));
+    for (final id in ['qobuz-web', 'amazon', 'deezer', 'ytmusic-spotiflac']) {
+      expect(
+        checked.updateStatus[id],
+        contains('compatibility review'),
+        reason: id,
+      );
+    }
+    // The native host can roll back lazily during a later provider call.
+    rolledBackFrom = '1.2.4';
+    installed['spotify-web'] = '1.2.3';
+    offline = true;
+    await checked.checkUpdates();
+    expect(
+      checked.extensions.firstWhere((e) => e.id == 'spotify-web').version,
+      '1.2.3',
+    );
+    expect(
+      checked.updateStatus['spotify-web'],
+      'Previous version restored · update check failed',
+    );
+    offline = false;
+    await checked.checkUpdates();
+    expect(
+      checked.updateStatus['spotify-web'],
+      'Previous version restored · awaiting another release',
+    );
+    expect(updates, ['spotify-web']);
+  });
+
+  for (final canUpdate in [true, false]) {
+    test(
+      'Tidal stays usable during background update (success: $canUpdate)',
+      () async {
+        final downloadStarted = Completer<void>();
+        final package = Completer<List<int>>();
+        final updated = Completer<void>();
+        final root = await Directory(
+          '${directory.path}/music-extensions/downloads',
+        ).create(recursive: true);
+        const choiceKey = 'hyperstream.mornye.choices.v1';
+        const preference = '{"catalog":"tidal-web","audio":"tidal-web"}';
+        saved[choiceKey] = preference;
+        final bytes = utf8.encode('verified fixture package');
+        var installedVersion = '1.2.14';
+        final tidalSources = MornyeSources(
+          directory: () async => directory,
+          read: (key) async => saved[key],
+          write: (key, value) async {
+            saved[key] = value;
+          },
+          registryBytes: (_) async => throw const SocketException('offline'),
+          packageBytes: (_) {
+            downloadStarted.complete();
+            return package.future;
+          },
+          native: (request) async {
+            final operation = request['op'] as String;
+            operations.add(operation);
+            if (operation == 'list') {
+              return [
+                {
+                  'id': 'tidal-web',
+                  'display_name': 'Tidal',
+                  'version': '1.2.19',
+                  'installed_version': installedVersion,
+                  'download_url': 'https://example.test/tidal.sflx',
+                  'sha256': sha256.convert(bytes).toString(),
+                  'audio': true,
+                  'installed': true,
+                  'enabled': true,
+                },
+              ];
+            }
+            if (operation == 'install') {
+              expect(
+                await File(request['path'] as String).readAsBytes(),
+                bytes,
+              );
+              installedVersion = '1.2.19';
+            }
+            return null;
+          },
+        );
+        addTearDown(tidalSources.dispose);
+        tidalSources.addListener(() {
+          if (tidalSources.extensions.singleOrNull?.version == '1.2.19' &&
+              !updated.isCompleted) {
+            updated.complete();
+          }
+        });
+        await tidalSources.restore();
+        await downloadStarted.future;
+        expect(tidalSources.extensions.single.version, '1.2.14');
+        expect(tidalSources.has('tidal-web'), isTrue);
+        expect(tidalSources.selected, 'tidal-web');
+        expect(tidalSources.audioProvider, 'tidal-web');
+        expect(tidalSources.busy, isNull);
+        if (canUpdate) {
+          package.complete(bytes);
+          await updated.future;
+          expect(tidalSources.extensions.single.updateAvailable, isFalse);
+          expect(operations, ['init', 'list', 'install', 'list']);
+        } else {
+          package.completeError(const SocketException('offline'));
+          // Wait for the failed attempt to release its staging directory.
+          for (
+            var attempt = 0;
+            attempt < 100 && !await root.list().isEmpty;
+            attempt++
+          ) {
+            await Future<void>.delayed(const Duration(milliseconds: 1));
+          }
+          expect(await root.list().isEmpty, isTrue);
+          expect(tidalSources.extensions.single.version, '1.2.14');
+          expect(tidalSources.error, isNull);
+          expect(operations, ['init', 'list']);
+        }
+        expect(saved[choiceKey], preference);
+        expect(tidalSources.selected, 'tidal-web');
+        expect(tidalSources.audioProvider, 'tidal-web');
+      },
+      timeout: const Timeout(Duration(seconds: 5)),
+    );
+  }
 
   for (final (detail, message) in [
     ('request timed out', 'took too long'),

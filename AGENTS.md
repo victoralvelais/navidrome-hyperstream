@@ -9,6 +9,10 @@ as they are identified and owns escalation of circular fixes under the rule
 below. Astra reviews and integrates changes, then reports the outcome against
 the acceptance criteria with Sol's findings and any outstanding checks.
 
+## Temporary OpenAI specialist routing
+
+Until the owner changes this preference, OpenAI workers may take over Claude assignments immediately. Use Sol (`gpt-6.2-sol`) at medium effort for Sonnet work and Astra (`gpt-6.2-astra`) at medium effort for Opus work, including circular fixes. Use native Codex subagents for these substitutions. No Claude attempt, Orca dispatch or wait is required. This takes precedence over conflicting specialist routing and wait rules below. Keep project leadership in the owner chat and use a separate fresh Sol for independent verification and release execution.
+
 ## Claude routing for implementation
 
 Use Claude workers through the Orca orchestration skill with an explicit model

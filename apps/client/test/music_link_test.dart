@@ -10,6 +10,19 @@ void main() {
   const video = 'dQw4w9WgXcQ';
   for (final (url, provider, kind, id) in [
     ('spotify:track:$spotify', 'spotify-web', MusicLinkKind.track, spotify),
+    ('sewerslvt.bandcamp.com', 'bandcamp', MusicLinkKind.artist, null),
+    (
+      'https://sewerslvt.bandcamp.com/album/skitzofrenia-simulation?from=search',
+      'bandcamp',
+      MusicLinkKind.album,
+      null,
+    ),
+    (
+      'https://sewerslvt.bandcamp.com/track/my-fvcked-up-head?token=private',
+      'bandcamp',
+      MusicLinkKind.track,
+      null,
+    ),
     (
       'open.spotify.com/intl-de/album/$spotify?si=x',
       'spotify-web',
@@ -105,14 +118,71 @@ void main() {
     });
   }
 
+  test('Amazon Music retains regional track context without share tokens', () {
+    final track = PastedLink.parse(
+      'https://music.amazon.co.uk/albums/B001234567?trackAsin=B000123ABC&ref=private',
+    ) as MusicLink;
+    expect(track.providerName, 'Amazon Music');
+    expect(track.sourceId, 'mornye:amazon');
+    expect(track.id, 'B000123ABC');
+    expect(track.kind, MusicLinkKind.track);
+    expect(track.resolvedByProvider, isTrue);
+    expect(
+      track.uri.toString(),
+      'https://music.amazon.co.uk/albums/B001234567?trackAsin=B000123ABC',
+    );
+    for (final kind in ['track', 'album', 'playlist']) {
+      final link =
+          PastedLink.parse('music.amazon.com/${kind}s/B001234567') as MusicLink;
+      expect(link.kind?.name, kind);
+    }
+  });
+
+  test('Deezer canonicalizes localized links and bounds short links', () async {
+    for (final kind in ['track', 'album', 'playlist']) {
+      final link = PastedLink.parse(
+        'deezer.com/us/$kind/987?token=private',
+      ) as MusicLink;
+      expect(link.providerName, 'Deezer');
+      expect(link.kind?.name, kind);
+      expect(link.id, '987');
+      expect(link.uri.toString(), 'https://www.deezer.com/$kind/987');
+    }
+    final link =
+        PastedLink.parse('https://link.deezer.com/s/123Ab') as MusicLink;
+    expect(link.shortLink, isTrue);
+    final expanded = await link.expand(
+      client: MockClient(
+        (_) async => http.Response(
+          '',
+          302,
+          headers: {
+            'location': 'https://www.deezer.com/fr/track/123?utm=private',
+          },
+        ),
+      ),
+    );
+    expect(expanded.uri.toString(), 'https://www.deezer.com/track/123');
+  });
+
   test('rejects unsupported links and retains ordinary search text', () {
     for (final input in [
+      'https://music.amazon.com.evil.test/tracks/B000123ABC',
+      'https://music.amazon.com/albums/B000123ABC?trackAsin=bad',
+      'https://music.amazon.com/tracks/B000123ABC?trackAsin=B000123DEF',
+      'https://music.amazon.com/albums/B000123ABC?trackAsin=B000123ABC&trackAsin=B000123DEF',
+      'https://www.deezer.com/track/malformed',
+      'https://link.deezer.com:8080/s/123Ab',
       'https://open.spotify.com.evil.test/track/$spotify',
       'https://open.spotify.com@evil.test/track/$spotify',
       'https://evil.test@open.spotify.com/track/$spotify',
       'https://open.spotify.com:8443/track/$spotify',
       'https://music.youtube.com/channel/UC123',
       'https://soundcloud.com/artist/followers',
+      'https://sewerslvt.bandcamp.com.evil.test/track/my-fvcked-up-head',
+      'https://sewerslvt.bandcamp.com:8443/track/my-fvcked-up-head',
+      'https://evil.test@sewerslvt.bandcamp.com/track/my-fvcked-up-head',
+      'https://sewerslvt.bandcamp.com/track%2Fmy-fvcked-up-head',
     ]) {
       expect(PastedLink.parse(input), isA<UnsupportedLink>(), reason: input);
     }

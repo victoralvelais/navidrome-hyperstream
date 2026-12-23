@@ -150,6 +150,7 @@ class _NowPlayingState extends State<_NowPlaying> {
       return 'Available on iPhone and iPad';
     }
     final source = track.source;
+    if (source?.allowsDownload == false) return bandcampStreamOnlyMessage;
     if (source != null && !source.available) {
       return 'This recording is unavailable from its source';
     }

@@ -341,3 +341,100 @@ enum CameraExport {
         return CameraExportError("Could not finish \(stage)\(detail). Your original take is kept.")
     }
 }
+
+/// Replays the source request and publishes only a complete local song.
+enum CameraSourceDownload {
+    enum Failure: LocalizedError {
+        case unavailable
+        case incomplete
+
+        var errorDescription: String? {
+            switch self {
+            case .unavailable:
+                return "The server did not provide a downloadable song. Your original camera video is kept."
+            case .incomplete:
+                return "The server did not provide the full song. Your original camera video is kept for retry."
+            }
+        }
+    }
+
+    static func store(_ original: URLRequest, using session: URLSession, at target: URL) async throws {
+        var request = original
+        request.setValue(nil, forHTTPHeaderField: "Range")
+        request.setValue(nil, forHTTPHeaderField: "If-Range")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let url = original.url, isPlaybackProxy(url) {
+            request.setValue("1", forHTTPHeaderField: "X-Hyperstream-Camera-Source")
+        }
+        for requestedRange in [false, true] {
+            try Task.checkCancellation()
+            let (temporary, response) = try await session.download(for: request)
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            guard let http = response as? HTTPURLResponse else { throw Failure.unavailable }
+            let values = try temporary.resourceValues(forKeys: [.fileSizeKey])
+            guard let bytes = values.fileSize else { throw Failure.incomplete }
+            if try isComplete(http, bytes: Int64(bytes)) {
+                try Task.checkCancellation()
+                try FileManager.default.moveItem(at: temporary, to: target)
+                return
+            }
+            // Some servers return a default slice for a plain GET. Ask for the
+            // entire file explicitly and validate it as a single response.
+            if !requestedRange { request.setValue("bytes=0-", forHTTPHeaderField: "Range") }
+        }
+        throw Failure.incomplete
+    }
+
+    static func isPlaybackProxy(_ url: URL) -> Bool {
+        guard url.scheme == "http", url.host == "127.0.0.1", url.port != nil,
+              let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath else {
+            return false
+        }
+        // SourceStreamProxy uses a 32-character URL-safe nonce and an encoded
+        // Mornye track identity as its two path segments.
+        let parts = path.split(separator: "/")
+        return parts.count == 2 && parts[0].utf8.count == 32 &&
+            parts[0].utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) ||
+                (48...57).contains($0) || $0 == 45 || $0 == 95 } &&
+            parts[1].removingPercentEncoding?.hasPrefix("mornye:") == true
+    }
+
+    /// Returns false for a valid slice. Invalid headers or a short body throw.
+    static func isComplete(_ response: HTTPURLResponse, bytes: Int64) throws -> Bool {
+        guard response.statusCode == 200 || response.statusCode == 206 else { throw Failure.unavailable }
+        let type = response.mimeType?.lowercased() ?? ""
+        let unsupported = ["application/json", "application/xml", "application/x-mpegurl",
+                           "application/vnd.apple.mpegurl", "audio/mpegurl", "audio/x-mpegurl"]
+        guard !type.hasPrefix("text/"), !type.hasPrefix("multipart/"), !unsupported.contains(type) else {
+            throw Failure.unavailable
+        }
+        let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+        guard encoding == nil || encoding == "identity" else { throw Failure.unavailable }
+        guard bytes > 0 else { throw Failure.incomplete }
+        if let length = response.value(forHTTPHeaderField: "Content-Length") {
+            guard decimal(length) == bytes else { throw Failure.incomplete }
+        }
+        let range = response.value(forHTTPHeaderField: "Content-Range")
+        if response.statusCode == 200 {
+            guard range == nil else { throw Failure.incomplete }
+            return true
+        }
+        let fields = range?.split(separator: " ") ?? []
+        guard fields.count == 2, fields[0].lowercased() == "bytes" else { throw Failure.incomplete }
+        let boundsAndSize = fields[1].split(separator: "/", omittingEmptySubsequences: false)
+        guard boundsAndSize.count == 2, let size = decimal(boundsAndSize[1]), size > 0 else {
+            throw Failure.incomplete
+        }
+        let bounds = boundsAndSize[0].split(separator: "-", omittingEmptySubsequences: false)
+        guard bounds.count == 2, let first = decimal(bounds[0]), let last = decimal(bounds[1]),
+              first <= last, last < size, bytes == last - first + 1 else {
+            throw Failure.incomplete
+        }
+        return first == 0 && bytes == size
+    }
+
+    private static func decimal<S: StringProtocol>(_ text: S) -> Int64? {
+        guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return Int64(text)
+    }
+}

@@ -12,3 +12,4 @@
 *.swift text eol=lf
 *.png binary
 *.ico binary
+*.sflx binary

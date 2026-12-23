@@ -89,7 +89,14 @@ class Track {
         genres: _trackGenres(json),
         year: _boundedInteger(json['year'], 1, 9999),
         source: saved && json['source'] is Map<String, dynamic>
-            ? SourceReference.fromJson(json['source'] as Map<String, dynamic>)
+            ? SourceReference.fromJson(
+                json['source'] as Map<String, dynamic>,
+                catalogMetadata: (
+                  title: json['title'] as String? ?? '',
+                  artist: json['artist'] as String? ?? '',
+                  durationMs: ((json['duration'] as num?)?.toInt() ?? 0) * 1000,
+                ),
+              )
             : null,
         starred: json['starred'] != null,
         addedAt: activityDate(json['created']),
@@ -139,6 +146,7 @@ class Track {
     int? playCount,
     bool? favorite,
     int? rating,
+    SourceReference? recording,
   }) => Track(
     id: id,
     title: title,
@@ -160,7 +168,7 @@ class Track {
     userRating: rating ?? userRating,
     genres: genres,
     year: year,
-    source: source,
+    source: recording ?? source,
   );
 }
 

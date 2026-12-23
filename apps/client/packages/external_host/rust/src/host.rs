@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -29,7 +30,7 @@ mod tests {
         let dir = host.directory("tidal-web").unwrap();
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("manifest.json"), json!({
-            "name":"tidal-web","version":"1.2.14","displayName":"Test source", "description":"Synthetic test provider", "author":"Hyperstream tests",
+            "name":"tidal-web","version":entry("tidal-web").unwrap()["version"],"displayName":"Test source", "description":"Synthetic test provider", "author":"Hyperstream tests",
             "type":["metadata_provider","download_provider"],"minAppVersion":"5.3.0",
             "permissions":{"network":["example.test"],"storage":true,"file":true}
         }).to_string()).unwrap();
@@ -51,6 +52,117 @@ mod tests {
     fn call(method: &str, args: Value, id: &str) -> Value {
         json!({"op":"call","id":"tidal-web","method":method,"args":args,"request_id":id})
     }
+
+    #[test]
+    fn bandcamp_streams_only_the_configured_fan_collection() {
+        let (_root, host) = fixture();
+        let dir = host.directory("bandcamp").unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            include_str!("../../extensions/bandcamp/manifest.json"),
+        )
+        .unwrap();
+        let mock = r#"
+            function fixtureSong(id, title, isrc) {
+                return {id, title, isrc, artist: 'Sewerslvt', albumId: 'album-1',
+                    album: 'Skitzofrenia Simulation', duration: 231,
+                    coverArt: 'https://bandcamp.com/api/subsonic/rest/getCoverArt.view?t=synthetic'};
+            }
+            const firstSong = fixtureSong('song-1', 'My Fvcked Up Head', ['USAAA2100001']);
+            const secondSong = fixtureSong('song-2', 'I Break My Heart & Yours', ['USAAA2100002']);
+            fetch = function (url) {
+                const fields = Object.fromEntries(url.split('?')[1].split('&').map(pair =>
+                    pair.split('=').map(decodeURIComponent)));
+                if (!url.startsWith('https://bandcamp.com/api/subsonic/rest/') ||
+                    fields.u !== 'fixture-fan' || fields.t !== utils.md5('fixture-secret' + fields.s) ||
+                    url.includes('fixture-secret')) throw new Error('Incorrect request');
+                const album = {id: 'album-1', name: 'Skitzofrenia Simulation', artist: 'Sewerslvt', songCount: 2};
+                let result;
+                if (url.includes('/search3.view?')) {
+                    const artist = {id: 'artist-1', name: 'Sewerslvt'};
+                    result = {searchResult3: {song: [firstSong, secondSong], album: [album], artist: [artist]}};
+                } else if (url.includes('/getSong.view?') && fields.id === 'song-1') {
+                    result = {song: firstSong};
+                } else if (url.includes('/getAlbum.view?') && fields.id === 'album-1') {
+                    result = {album: {...album, song: [secondSong, firstSong]}};
+                } else if (url.includes('/getArtist.view?') && fields.id === 'artist-1') {
+                    result = {artist: {id: fields.id, album: [album]}};
+                } else {
+                    throw new Error('Unexpected request');
+                }
+                return {ok: true, status: 200, json: () => ({'subsonic-response': {status: 'ok', ...result}})};
+            };
+        "#;
+        fs::write(
+            dir.join("index.js"),
+            format!(
+                "{}\n{}",
+                mock,
+                include_str!("../../extensions/bandcamp/index.js")
+            ),
+        )
+        .unwrap();
+        host.call(&json!({"op":"enable","id":"bandcamp","enabled":true}))
+            .unwrap();
+        let call = |method: &str, args: Value| {
+            host.call(&json!({"op":"call","id":"bandcamp","method":method,"args":args,"request_id":"bandcamp-fixture"}))
+                .unwrap()
+        };
+        let save = |username: &str| {
+            host.call(&json!({"op":"save_settings","id":"bandcamp","values":{"username":username,"password":"fixture-secret"}}))
+                .unwrap();
+        };
+        assert_eq!(
+            call("customSearch", json!(["Sewerslvt", {}]))["error_code"],
+            "bandcamp_credentials_required"
+        );
+        save("fixture-fan");
+        let results = call("customSearch", json!(["Sewerslvt", {}]));
+        assert_eq!(results["artists"][0]["name"], "Sewerslvt");
+        assert_eq!(results["tracks"][0]["name"], "My Fvcked Up Head");
+        assert!(results["tracks"][0]["cover_url"].is_null());
+        assert!(!results.to_string().contains("fixture-fan"));
+        let song_id = &results["tracks"][0]["id"];
+        let album_id = &results["albums"][0]["id"];
+        let artist_id = &results["artists"][0]["id"];
+        assert_eq!(
+            call("getArtist", json!([artist_id]))["albums"][0]["id"],
+            *album_id
+        );
+        let album = call("getAlbum", json!([album_id]));
+        assert_eq!(album["tracks"][0]["id"], results["tracks"][1]["id"]);
+        assert_eq!(album["tracks"][1]["id"], *song_id);
+        assert_eq!(
+            call(
+                "checkAvailability",
+                json!(["USAAA2100099", "My Fvcked Up Head"])
+            )["available"],
+            false
+        );
+        assert_eq!(
+            call(
+                "checkAvailability",
+                json!(["US-AAA-21-00001", "My Fvcked Up Head"])
+            )["track_id"],
+            *song_id
+        );
+        let resolved = call("hyperstreamResolve", json!([song_id]));
+        let url = resolved["url"].as_str().unwrap();
+        assert!(url.starts_with("https://bandcamp.com/api/subsonic/rest/stream.view?"));
+        assert!(url.contains("&t=") && url.contains("&s=") && url.ends_with("&id=song-1"));
+        assert!(!url.contains("fixture-secret"));
+        assert_eq!(
+            call("hyperstreamDownload", json!([song_id]))["error_code"],
+            "bandcamp_stream_only"
+        );
+        save("other-fan");
+        assert_eq!(
+            call("hyperstreamResolve", json!([song_id]))["error_code"],
+            "recording_unavailable"
+        );
+    }
+
     fn soundcloud_fixture() -> (tempfile::TempDir, Host) {
         let (root, host) = fixture();
         let dir = host.directory("soundcloud").unwrap();
@@ -263,9 +375,9 @@ mod tests {
         fs::write(dir.join("index.js"), r#"
             function requestInnerTubeAudioDownload(id) {
                 if (id === 'failed') throw new Error('provider unavailable');
-                return {extension:'.opus', url:'https://example.test/opus', bitrate:160000, alternatives:
+                return {extension:'.opus', mimeType:'audio/webm', url:'https://example.test/opus', bitrate:160000, alternatives:
                     id === 'opus' ? [] : [{extension:'.m4a', url:'https://example.test/'+id,
-                        ua:'Synthetic client', bitrate:id === 'invalid-bitrate' ? 10000001 : 127600}]};
+                        mimeType:id === 'video-only' ? 'video/mp4' : 'audio/mp4', ua:'Synthetic client', bitrate:id === 'invalid-bitrate' ? 10000001 : 127600}]};
             }
             function waitUntilAvailable() { return true; }
             function fetchVideoMetadataSync(id) { return {id:id, title:'User upload', duration:150}; }
@@ -360,6 +472,7 @@ mod tests {
         assert_eq!(direct["prepareOnFailure"], true);
         assert_eq!(direct["bitrate_kbps"], 128);
         assert!(resolve("invalid-bitrate").get("bitrate_kbps").is_none());
+        assert_eq!(resolve("video-only"), json!({"prepare":true}));
         assert_eq!(resolve("opus"), json!({"prepare":true}));
         assert_eq!(resolve("failed"), json!({"prepare":true}));
     }
@@ -400,6 +513,234 @@ mod tests {
                 .unwrap()["url"],
             "https://example.test/123.flac"
         );
+    }
+    #[test]
+    fn tidal_keeps_old_package_until_verified_upgrade_is_activated() {
+        let (_root, host) = fixture();
+        let old = host.packages.join("tidal-web-1.2.14");
+        let current = host.directory("tidal-web").unwrap();
+        fs::rename(&current, &old).unwrap();
+        let manifest_path = old.join("manifest.json");
+        let manifest = fs::read_to_string(&manifest_path).unwrap();
+        fs::write(
+            &manifest_path,
+            manifest.replace(
+                entry("tidal-web").unwrap()["version"].as_str().unwrap(),
+                "1.2.14",
+            ),
+        )
+        .unwrap();
+        let version = || {
+            host.call(&json!({"op":"list"}))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|provider| provider["id"] == "tidal-web")
+                .unwrap()["installed_version"]
+                .clone()
+        };
+        assert_eq!(version(), "1.2.14");
+        assert_eq!(
+            host.call(&call("getTrack", json!(["old"]), "old")).unwrap()["id"],
+            "old"
+        );
+        host.call(&json!({"op":"save_settings","id":"tidal-web","values":{"countryCode":"GB"}}))
+            .unwrap();
+        host.call(&json!({"op":"enable","id":"tidal-web","enabled":false}))
+            .unwrap();
+        let staging = tempfile::tempdir_in(&host.packages).unwrap();
+        fs::write(staging.path().join("manifest.json"), &manifest).unwrap();
+        fs::write(staging.path().join("index.js"), "invalid syntax !!!").unwrap();
+        let registration = host.slot("tidal-web");
+        let mut slot = registration.lock().unwrap();
+        let expected = entry("tidal-web").unwrap();
+        assert!(
+            host.activate_package("tidal-web", &expected, staging.path(), &mut slot)
+                .is_err()
+        );
+        assert_eq!(version(), "1.2.14");
+        fs::write(
+            staging.path().join("index.js"),
+            "function fetchDownloadInfo() {} function inferOutputExtension() {} registerExtension({download:function(){},getTrack: id => ({id, name:'Updated'})});",
+        )
+        .unwrap();
+        host.activate_package("tidal-web", &expected, staging.path(), &mut slot)
+            .unwrap();
+        drop(slot);
+        assert_eq!(version(), expected["version"]);
+        assert!(!host.enabled("tidal-web").unwrap());
+        assert!(old.join("index.js").is_file());
+        assert_eq!(
+            host.call(&json!({"op":"settings","id":"tidal-web"}))
+                .unwrap()["values"]["countryCode"],
+            "GB"
+        );
+        host.call(&json!({"op":"enable","id":"tidal-web","enabled":true}))
+            .unwrap();
+        assert_eq!(
+            host.call(&call("getTrack", json!(["updated"]), "updated"))
+                .unwrap()["name"],
+            "Updated"
+        );
+    }
+
+    #[test]
+    fn amazon_and_deezer_stage_only_clear_audio() {
+        let (_root, host) = fixture();
+        for (id, script, quality) in [
+            (
+                "amazon",
+                r#"
+                function callZarzMedia(id) {
+                    return {decryptionKey:id === 'clear' ? '' : 'protected'};
+                }
+                function callCustomMedia(id) {return callZarzMedia(id);}
+                function inspect(id) { return callZarzMedia(id); }
+            "#,
+                "best",
+            ),
+            (
+                "deezer",
+                r#"
+                function parseBoolean(value, fallback) {return typeof value === 'boolean' ? value : fallback;}
+                function descriptorRequiresClientDecryption(descriptor) {return descriptor.requires_client_decryption === true;}
+                function resolveDownloadDescriptor(id) {
+                    return {success:true, direct_downloadable:id !== 'ambiguous',
+                      requires_client_decryption:id === 'protected'};
+                }
+                function inspect(id) {return resolveDownloadDescriptor(id);}
+            "#,
+                "flac",
+            ),
+        ] {
+            let dir = host.directory(id).unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("manifest.json"),
+                json!({
+                    "name":id, "version":entry(id).unwrap()["version"], "displayName":"Test source",
+                    "description":"Synthetic test provider", "author":"Hyperstream tests",
+                    "type":["metadata_provider","download_provider"], "minAppVersion":"5.3.0",
+                    "permissions":{"file":true}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::write(dir.join("index.js"), format!(r#"
+                {script}
+                registerExtension({{
+                    customSearch: query => [{{id:'clear', name:query}}],
+                    checkAvailability: () => ({{available:true, track_id:'clear'}}),
+                    download: function(id, quality, path) {{
+                        try {{inspect(id);}} catch (e) {{return {{success:false,error_message:e.message}};}}
+                        if (quality !== '{quality}') throw new Error('Unexpected quality');
+                        var result = file.write(path, id);
+                        return result.success ? {{success:true, file_path:path}} : result;
+                    }}
+                }});
+            "#)).unwrap();
+            host.call(&json!({"op":"enable","id":id,"enabled":true}))
+                .unwrap();
+            let call = |method: &str, args: Value| {
+                host.call(&json!({"op":"call","id":id,"method":method,"args":args,
+                    "request_id":"metadata-fixture"}))
+                    .unwrap()
+            };
+            assert_eq!(call("customSearch", json!(["Song", {}]))[0]["name"], "Song");
+            assert_eq!(
+                call("checkAvailability", json!(["isrc", "Song", "Artist", {}]))["track_id"],
+                "clear"
+            );
+            assert_eq!(
+                call("hyperstreamResolve", json!(["clear"]))["prepare"],
+                true
+            );
+            let staging = tempfile::tempdir_in(&host.downloads).unwrap();
+            let output = staging.path().join("audio.flac");
+            let download = |track| {
+                host.call(&json!({"op":"download","id":id,"method":"hyperstreamDownload",
+                    "args":[track,"LOSSLESS",&output],"directory":staging.path(),"request_id":"audio-fixture"}))
+                    .unwrap()
+            };
+            assert_eq!(download("protected")["success"], false);
+            if id == "deezer" {
+                assert_eq!(download("ambiguous")["success"], false);
+            }
+            assert!(!output.exists());
+            assert_eq!(download("clear")["success"], true);
+            assert_eq!(fs::read_to_string(&output).unwrap(), "clear");
+        }
+    }
+
+    #[test]
+    fn retires_only_superseded_managed_generation() {
+        let (_root, host) = fixture();
+        let retained = json!({"directory":"tidal-web.gen-good"});
+        let retired = json!({"directory":"tidal-web.gen-older"});
+        for rec in [&retained, &retired] {
+            fs::create_dir(host.packages.join(rec["directory"].as_str().unwrap())).unwrap();
+        }
+        host.retire("tidal-web", &retained, &retained);
+        host.retire("tidal-web", &retired, &retained);
+        assert!(host.packages.join("tidal-web.gen-good").is_dir());
+        assert!(!host.packages.join("tidal-web.gen-older").exists());
+        let legacy = host.state(&entry("tidal-web").unwrap()).unwrap();
+        host.retire("tidal-web", &legacy["active"], &retained);
+        assert!(host.directory("tidal-web").unwrap().exists());
+    }
+    #[test]
+    fn failed_generation_rolls_back_after_restart() {
+        let (root, host) = fixture();
+        let provider = entry("tidal-web").unwrap();
+        let previous = host.state(&provider).unwrap()["active"].clone();
+        let name = "tidal-web.gen-broken";
+        let failed = host.packages.join(name);
+        fs::create_dir(&failed).unwrap();
+        fs::write(failed.join("manifest.json"), "{}").unwrap();
+        fs::write(failed.join("index.js"), "invalid !!!").unwrap();
+        host.save_state(
+            "tidal-web",
+            &json!({
+                "active":{"version":"1.2.999","directory":name},"previous":previous
+            }),
+        )
+        .unwrap();
+        drop(host);
+        let open = || {
+            Host::new(
+                &json!({"root":root.path(),"key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}),
+            )
+            .unwrap()
+        };
+        let restarted = open();
+        assert_eq!(
+            restarted
+                .call(&call("getTrack", json!(["restored"]), "after-restart"))
+                .unwrap()["id"],
+            "restored"
+        );
+        drop(restarted);
+        let after = open().state(&provider).unwrap();
+        assert_eq!(after["active"], previous);
+        assert_eq!(after["rolled_back_from"], "1.2.999");
+    }
+    #[test]
+    fn strictly_newer_patches_only_for_supported_adapters() {
+        assert!(patch_allowed("tidal-web", "1.2.9", "1.2.10"));
+        for bad in [
+            "1.2.9",
+            "1.2.8",
+            "1.3.0",
+            "1.2.010",
+            "1.2.10-beta",
+            "../1.2.10",
+        ] {
+            assert!(!patch_allowed("tidal-web", "1.2.9", bad));
+        }
+        for id in ["amazon", "deezer", "bandcamp", "unknown"] {
+            assert!(!patch_allowed(id, "1.2.9", "1.2.10"));
+        }
     }
     #[test]
     fn rejects_unverified_package_and_unknown_provider() {
@@ -526,6 +867,71 @@ fn entry(id: &str) -> Result<Value, String> {
         .find(|e| e["id"] == id)
         .ok_or("Unsupported provider".into())
 }
+fn triplet(s: &str) -> Option<[u32; 3]> {
+    let mut parts = s.split('.');
+    let mut result = [0; 3];
+    for value in &mut result {
+        let part = parts.next()?;
+        *value = part.parse().ok()?;
+        if part != value.to_string() {
+            return None;
+        }
+    }
+    parts.next().is_none().then_some(result)
+}
+fn patch_allowed(id: &str, base: &str, candidate: &str) -> bool {
+    matches!(
+        id,
+        "spotify-web" | "tidal-web" | "soundcloud" | "qobuz-web" | "ytmusic-spotiflac"
+    ) && matches!((triplet(base),triplet(candidate)),(Some([a,b,c]),Some([x,y,z])) if a==x && b==y && z>c)
+}
+fn execution_digest(dir: &Path) -> Result<String, String> {
+    let mut digest = Sha256::new();
+    for name in ["manifest.json", "index.js"] {
+        let bytes = fs::read(dir.join(name)).map_err(err)?;
+        digest.update((bytes.len() as u64).to_be_bytes());
+        digest.update(bytes);
+    }
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+fn contract(id: &str) -> Result<String, String> {
+    let helpers: &[&str] = match id {
+        "tidal-web" => &["fetchDownloadInfo", "inferOutputExtension"],
+        "qobuz-web" => &["resolveDownloadInfo", "fetchProviderDownloadInfo"],
+        "amazon" => &["callZarzMedia", "callCustomMedia"],
+        "deezer" => &[
+            "resolveDownloadDescriptor",
+            "descriptorRequiresClientDecryption",
+            "parseBoolean",
+        ],
+        "ytmusic-spotiflac" => &["requestInnerTubeAudioDownload", "fetchVideoMetadataSync"],
+        "soundcloud" => &[
+            "isFullPlayableTrack",
+            "rankTranscodings",
+            "fetchTrackData",
+            "scGet",
+            "resolveStreamURL",
+        ],
+        "spotify-web" | "bandcamp" => &[],
+        _ => return Err("Unsupported provider".into()),
+    };
+    let mut checks: Vec<_> = helpers
+        .iter()
+        .map(|h| format!("typeof {h} === 'function'"))
+        .collect();
+    checks.push("['getTrack','customSearch','searchTracks','handleUrl'].some(k => typeof e[k] === 'function')".into());
+    if id != "spotify-web" && id != "bandcamp" {
+        checks.push("typeof e.download === 'function'".into());
+    }
+    let checks = checks.join(" && ");
+    Ok(format!(
+        "var hsCheckedRegister = registerExtension; registerExtension = function(e) {{ if (!({checks})) throw new Error('Incompatible provider contract'); return hsCheckedRegister(e); }};"
+    ))
+}
 impl Host {
     pub fn new(request: &Value) -> Result<Self, String> {
         let root = Path::new(text(request, "root")?);
@@ -564,6 +970,157 @@ impl Host {
             .packages
             .join(format!("{}-{}", id, text(&e, "version")?)))
     }
+    fn state(&self, provider: &Value) -> Result<Value, String> {
+        let id = text(provider, "id")?;
+        match fs::read(self.packages.join(format!("{id}.active.json"))) {
+            Ok(bytes) => {
+                let state: Value = serde_json::from_slice(&bytes).map_err(err)?;
+                for key in ["active", "previous"] {
+                    let rec = &state[key];
+                    if key == "previous" && rec.is_null() {
+                        continue;
+                    }
+                    let version = text(rec, "version")?;
+                    let name = text(rec, "directory")?;
+                    if triplet(version).is_none()
+                        || !(name == format!("{id}-{version}")
+                            || name.strip_prefix(&format!("{id}.gen-")).is_some_and(|s| {
+                                !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric())
+                            }))
+                    {
+                        return Err("Invalid provider activation record".into());
+                    }
+                }
+                return Ok(state);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(err(e)),
+        }
+        let mut records = std::iter::once(&provider["version"])
+            .chain(
+                provider["previous_versions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(std::iter::once(&provider["previous_version"]))
+            .filter_map(Value::as_str)
+            .filter_map(|version| {
+                let name = format!("{id}-{version}");
+                let dir = self.packages.join(&name);
+                (dir.join("manifest.json").is_file() && dir.join("index.js").is_file())
+                    .then(|| json!({"version":version,"directory":name}))
+            });
+        let active = records.next();
+        let previous = records.find(|r| Some(r) != active.as_ref());
+        Ok(json!({"active":active,"previous":previous}))
+    }
+    fn save_state(&self, id: &str, state: &Value) -> Result<(), String> {
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.packages).map_err(err)?;
+        serde_json::to_writer(&mut tmp, state).map_err(err)?;
+        tmp.as_file().sync_all().map_err(err)?;
+        tmp.persist(self.packages.join(format!("{id}.active.json")))
+            .map_err(err)?;
+        Ok(())
+    }
+    fn installed_directory(&self, id: &str) -> Result<PathBuf, String> {
+        let state = self.state(&entry(id)?)?;
+        Ok(self.packages.join(
+            state["active"]["directory"]
+                .as_str()
+                .ok_or("Install this provider in Music sources")?,
+        ))
+    }
+    fn load_runtime(
+        &self,
+        dir: &Path,
+        checked: Option<(&str, &str)>,
+    ) -> Result<Arc<ExtensionRuntime>, String> {
+        let manifest = fs::read_to_string(dir.join("manifest.json")).map_err(err)?;
+        // Preserve the provider's callback protocol. The scoped authentication
+        // browser captures it without registering that scheme globally.
+        let source = fs::read_to_string(dir.join("index.js")).map_err(err)?;
+        let check = if let Some((id, version)) = checked {
+            let identity: Value = serde_json::from_str(&manifest).map_err(err)?;
+            if identity["name"] != id || identity["version"] != version {
+                return Err("Provider package identity did not match".into());
+            }
+            contract(id)?
+        } else {
+            String::new()
+        };
+        let source = format!("{}\n{check}\n{}", include_str!("adapter.js"), source);
+        self.environment
+            .load(&manifest, &source, RuntimeLimits::default())
+            .map_err(err)
+    }
+    fn activate_package(
+        &self,
+        id: &str,
+        expected: &Value,
+        staging: &Path,
+        slot: &mut Option<Arc<ExtensionRuntime>>,
+    ) -> Result<(), String> {
+        let current = self.state(&entry(id)?)?;
+        let version = text(expected, "version")?;
+        let candidate = self.load_runtime(staging, Some((id, version)))?;
+        let generation = tempfile::Builder::new()
+            .prefix(&format!("{id}.gen-"))
+            .tempdir_in(&self.packages)
+            .map_err(err)?;
+        for item in fs::read_dir(staging).map_err(err)? {
+            let item = item.map_err(err)?;
+            fs::rename(item.path(), generation.path().join(item.file_name())).map_err(err)?;
+        }
+        let name = generation
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        if current["active"].is_null() {
+            self.environment
+                .set_setting(id, "_hyperstream_enabled", json!(true))
+                .map_err(err)?;
+        }
+        let enabled = self.enabled(id)?;
+        let checksum = execution_digest(generation.path())?;
+        self.save_state(
+            id,
+            &json!({"active":{"version":version,"directory":name,"checksum":checksum},"previous":current["active"]}),
+        )?;
+        let _ = generation.keep();
+        self.retire(id, &current["previous"], &current["active"]);
+        if let Some(runtime) = slot.take() {
+            runtime.shutdown();
+        }
+        if enabled {
+            *slot = Some(candidate);
+        } else {
+            candidate.shutdown();
+        }
+        Ok(())
+    }
+    // Only remove a generated directory that the just-replaced pointer owned.
+    // Legacy installs may belong to older application versions.
+    fn retire(&self, id: &str, retired: &Value, retained: &Value) {
+        let Some(name) = retired["directory"].as_str() else {
+            return;
+        };
+        if retained["directory"] == name
+            || !name
+                .strip_prefix(&format!("{id}.gen-"))
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return;
+        }
+        let path = self.packages.join(name);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir())
+            && fs::canonicalize(&path).is_ok_and(|p| p.parent() == Some(self.packages.as_path()))
+        {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
     fn slot(&self, id: &str) -> Slot {
         self.runtimes
             .lock()
@@ -580,21 +1137,35 @@ impl Host {
         if let Some(runtime) = slot {
             return Ok(runtime.clone());
         }
-        let dir = self.directory(id)?;
         if !self.enabled(id)? {
             return Err("Enable this provider in Music sources".into());
         }
-        let manifest: Value =
-            serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).map_err(err)?)
-                .map_err(err)?;
-        // Preserve the provider's callback protocol. The scoped authentication
-        // browser captures it without registering that scheme globally.
-        let source = fs::read_to_string(dir.join("index.js")).map_err(err)?;
-        let source = format!("{}\n{}", include_str!("adapter.js"), source);
-        let runtime = self
-            .environment
-            .load(&manifest.to_string(), &source, RuntimeLimits::default())
-            .map_err(err)?;
+        let state = self.state(&entry(id)?)?;
+        let load = |rec: &Value| {
+            let name = text(rec, "directory")?;
+            let checked = name
+                .starts_with(&format!("{id}.gen-"))
+                .then(|| (id, rec["version"].as_str().unwrap()));
+            let dir = self.packages.join(name);
+            if checked.is_some() && rec["checksum"] != execution_digest(&dir)? {
+                return Err("Installed provider checksum did not match".into());
+            }
+            self.load_runtime(&dir, checked)
+        };
+        if state["active"].is_null() {
+            return Err("Install this provider in Music sources".into());
+        }
+        let runtime = match load(&state["active"]) {
+            Ok(runtime) => runtime,
+            Err(error) if !state["previous"].is_null() => {
+                let previous = load(&state["previous"])
+                    .map_err(|e| format!("{error}; rollback failed: {e}"))?;
+                self.save_state(id,&json!({"active":state["previous"],"rolled_back_from":state["active"]["version"]}))?;
+                self.retire(id, &state["active"], &state["previous"]);
+                previous
+            }
+            Err(error) => return Err(error),
+        };
         *slot = Some(runtime.clone());
         Ok(runtime)
     }
@@ -614,12 +1185,15 @@ impl Host {
                         .into_iter()
                         .map(|mut e| {
                             let id = e["id"].as_str().unwrap().to_owned();
-                            e["installed"] =
-                                json!(self.directory(&id).unwrap().join("index.js").is_file());
+                            let state = self.state(&e)?;
+                            let version = state["active"]["version"].as_str();
+                            e["rolled_back_from"] = state["rolled_back_from"].clone();
+                            e["installed"] = json!(version.is_some());
+                            e["installed_version"] = json!(version);
                             e["enabled"] = json!(self.enabled(&id).unwrap_or(false));
-                            e
+                            Ok::<Value, String>(e)
                         })
-                        .collect(),
+                        .collect::<Result<Vec<_>, _>>()?,
                 ));
             }
             "ffmpeg_poll" => {
@@ -676,29 +1250,57 @@ impl Host {
         match text(r, "op")? {
             "install" => {
                 let path = Path::new(text(r, "path")?);
-                let bytes = fs::read(path).map_err(err)?;
+                let selected = if r["update"].is_null() {
+                    &expected
+                } else {
+                    if !patch_allowed(
+                        id,
+                        text(&expected, "version")?,
+                        text(&r["update"], "version")?,
+                    ) {
+                        return Err("Unsupported provider update".into());
+                    }
+                    &r["update"]
+                };
+                let version = text(selected, "version")?;
+                let state = self.state(&expected)?;
+                if let Some(current) = state["active"]["version"].as_str() {
+                    if triplet(version) < triplet(current) {
+                        return Err("Provider downgrades are unsupported".into());
+                    }
+                }
+                if state["rolled_back_from"] == version {
+                    return Err("This provider version previously failed validation".into());
+                }
+                let mut bytes = Vec::new();
+                fs::File::open(path)
+                    .map_err(err)?
+                    .take(16 * 1024 * 1024 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(err)?;
                 let hash: String = Sha256::digest(&bytes)
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect();
-                if bytes.len() > 16 * 1024 * 1024 || hash != text(&expected, "sha256")? {
+                if bytes.len() > 16 * 1024 * 1024 || hash != text(selected, "sha256")? {
                     return Err("Provider package checksum did not match".into());
                 }
-                let mut package = ExtensionPackage::open(path).map_err(err)?;
-                if package.manifest.name != id
-                    || package.manifest.version != text(&expected, "version")?
-                {
+                if state["active"]["version"] == version {
+                    return Ok(Value::Null);
+                }
+                // Parse exactly the verified bytes even if the original path changes.
+                let mut archive = tempfile::Builder::new()
+                    .suffix(".sflx")
+                    .tempfile_in(&self.packages)
+                    .map_err(err)?;
+                archive.write_all(&bytes).map_err(err)?;
+                let mut package = ExtensionPackage::open(archive.path()).map_err(err)?;
+                if package.manifest.name != id || package.manifest.version != version {
                     return Err("Provider package identity did not match".into());
                 }
-                let destination = self.directory(id)?;
-                if !destination.exists() {
-                    let staging = tempfile::tempdir_in(&self.packages).map_err(err)?;
-                    package.extract(staging.path(), &|| Ok(())).map_err(err)?;
-                    fs::rename(staging.path(), destination).map_err(err)?;
-                }
-                self.environment
-                    .set_setting(id, "_hyperstream_enabled", json!(true))
-                    .map_err(err)?;
+                let staging = tempfile::tempdir_in(&self.packages).map_err(err)?;
+                package.extract(staging.path(), &|| Ok(())).map_err(err)?;
+                self.activate_package(id, selected, staging.path(), &mut slot)?;
                 Ok(Value::Null)
             }
             "enable" => {
@@ -712,7 +1314,8 @@ impl Host {
             }
             "settings" => {
                 let manifest: Value = serde_json::from_str(
-                    &fs::read_to_string(self.directory(id)?.join("manifest.json")).map_err(err)?,
+                    &fs::read_to_string(self.installed_directory(id)?.join("manifest.json"))
+                        .map_err(err)?,
                 )
                 .map_err(err)?;
                 Ok(
@@ -768,9 +1371,16 @@ impl Host {
                                 .map_err(err)?,
                         );
                         let method = text(r, "method")?;
+                        if id == "bandcamp" && (op == "download" || method == "hyperstreamDownload")
+                        {
+                            return Ok(
+                                json!({"success":false,"error_code":"bandcamp_stream_only"}),
+                            );
+                        }
                         if ![
                             "getTrack",
                             "getAlbum",
+                            "getArtist",
                             "getPlaylist",
                             "handleUrl",
                             "searchTracks",
@@ -791,9 +1401,9 @@ impl Host {
                         .contains(&method)
                             && runtime
                                 .preflight_signed_session(Some(lease.clone()), 60_000)
-                                .map_err(err)?
+                                .map_err(|e| format!("signed-session-preflight: {e}"))?
                         {
-                            return Ok(json!({"needs_verification":true}));
+                            return Ok(json!({"needs_verification":true,"session_preflight":true}));
                         }
                         let args = r["args"].to_string();
                         let value = if op == "download" {

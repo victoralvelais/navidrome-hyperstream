@@ -23,7 +23,9 @@ import '../library/cover_art.dart';
 import '../playlists/playlist_mix_editor.dart';
 import 'volume_button.dart';
 import 'playback_settings_group.dart';
+import 'recording_choice_sheet.dart';
 import 'player_actions.dart';
+import '../../services/music_provider.dart';
 import 'audio_share_dialog.dart';
 import '../../widgets/glass_overlays.dart';
 import '../../widgets/edge_back_gesture.dart';
@@ -328,9 +330,7 @@ class _Previous extends StatelessWidget {
     tooltip: 'Previous track',
     color: Theme.of(context).colorScheme.onSurface,
     iconSize: large ? 38 : 24,
-    onPressed:
-        state.controls.contains(MediaControl.skipToPrevious) &&
-            state.processingState != AudioProcessingState.error
+    onPressed: state.controls.contains(MediaControl.skipToPrevious)
         ? playback.skipToPrevious
         : null,
     icon: const AppIcon(Icons.skip_previous_rounded),
@@ -351,9 +351,7 @@ class _Next extends StatelessWidget {
     tooltip: 'Next track',
     color: Theme.of(context).colorScheme.onSurface,
     iconSize: large ? 38 : 24,
-    onPressed:
-        state.controls.contains(MediaControl.skipToNext) &&
-            state.processingState != AudioProcessingState.error
+    onPressed: state.controls.contains(MediaControl.skipToNext)
         ? playback.skipToNext
         : null,
     icon: const AppIcon(Icons.skip_next_rounded),
@@ -403,6 +401,23 @@ class _PlayerErrors extends StatelessWidget {
           onPressed: playback.pause,
           child: const Text('Stop retrying'),
         ),
+      if (state.processingState == AudioProcessingState.error)
+        if (playback.recordingChoice case final choice?)
+          TextButton(
+            onPressed: () async {
+              final selected = await chooseSpotifyRecording(context, choice);
+              if (selected == null || !context.mounted) return;
+              try {
+                await playback.playRecordingChoice(choice, selected);
+              } on SourceException catch (failure) {
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context)
+                      .showSnackBar(SnackBar(content: Text(failure.message)));
+                }
+              }
+            },
+            child: const Text('Choose recording'),
+          ),
       if (state.processingState == AudioProcessingState.error)
         TextButton(
           onPressed: () => _showPlaybackDiagnostics(context, playback),

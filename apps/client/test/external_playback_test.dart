@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,6 +11,7 @@ import 'package:hyperstream_client/models/library.dart';
 import 'package:hyperstream_client/models/source_reference.dart';
 import 'package:hyperstream_client/services/external_sources.dart';
 import 'package:hyperstream_client/services/navidrome_client.dart';
+import 'package:hyperstream_client/services/playback_diagnostics.dart';
 import 'package:hyperstream_client/services/playback_service.dart';
 import 'package:hyperstream_client/services/playback_store.dart';
 import 'package:hyperstream_client/services/recent_radio_service.dart';
@@ -185,6 +187,46 @@ void main() {
       },
     );
   }
+
+  testWidgets('Next can leave a disabled provider without removing its row', (
+    tester,
+  ) async {
+    const disabled = SourceException('Provider disabled.', retryable: false);
+    final client = NavidromeClient(
+      serverUrl: 'https://library.example',
+      username: 'test',
+      password: 'test',
+    );
+    final player = FakePlayer();
+    final playback = PlaybackService(
+      player: player,
+      configureSession: (_) async {},
+      sourceStreamUri: (_) => throw disabled,
+    );
+    addTearDown(() async {
+      client.close();
+      final disposing = playback.dispose();
+      await tester.pump();
+      await disposing;
+    });
+
+    await playback.playAlbum(client, const [externalSong, librarySong], 0);
+    expect(playback.error.value, disabled.message);
+    expect(player.loaded, isEmpty);
+
+    await playback.skipToNext();
+    expect(playback.error.value, isNull);
+    expect(playback.mediaItem.value?.id, librarySong.id);
+    expect(player.playing, isTrue);
+    expect(playback.queue.value.map((item) => item.id), [
+      externalSong.id,
+      librarySong.id,
+    ]);
+    // ignore: experimental_member_use
+    final unavailable = player.loaded.single.first as StreamAudioSource;
+    await expectLater(unavailable.request(), throwsA(same(disabled)));
+    await playback.pause();
+  });
 
   for (final failureBelongsToSelection in [true, false]) {
     testWidgets(
@@ -397,9 +439,11 @@ void main() {
       );
       final player = FakePlayer()..failNextLoad = true;
       final verification = Completer<bool>();
+      final diagnostics = PlaybackDiagnostics();
       var prompts = 0;
       final playback = PlaybackService(
         player: player,
+        diagnostics: diagnostics,
         sourceStreamUri: (_) => Uri.parse('http://127.0.0.1/synthetic'),
         sourceFailure: (_) => sources.verification.value == 'tidal-web'
             ? ProviderVerificationRequired('tidal-web', name: 'Tidal')
@@ -422,8 +466,14 @@ void main() {
       sources.verification.value = 'tidal-web';
       await playback.playAlbum(client, [externalSong], 0);
       expect(player.currentIndex, isNull);
-      expect(playback.trackAt(0), isNull);
+      expect(playback.trackAt(0)?.id, externalSong.id);
       expect(playback.error.value, contains('Tidal needs verification'));
+      final report = jsonDecode(diagnostics.report()) as Map<String, dynamic>;
+      final failedPlayerEvent = (report['events'] as List).singleWhere(
+        (event) => event['stage'] == 'player' && event['outcome'] == 'failed',
+      );
+      expect(failedPlayerEvent['source'], 'Tidal');
+      expect(failedPlayerEvent['reasons'], contains('verification-required'));
       expect(playback.reconnecting, false);
       expect(prompts, 1);
       player.errors.add(PlayerException(1, 'private', 0));

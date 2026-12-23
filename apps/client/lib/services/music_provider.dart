@@ -10,10 +10,16 @@ import 'music_link.dart';
 import 'playback_diagnostics.dart';
 
 class SourceException implements Exception {
-  const SourceException(this.message, {this.retryable = true, this.facts});
+  const SourceException(
+    this.message, {
+    this.retryable = true,
+    this.facts,
+    this.skipFallback = false,
+  });
   final String message;
   final bool retryable;
   final PlaybackFailureFacts? facts;
+  final bool skipFallback;
   @override
   String toString() => message;
 }
@@ -35,10 +41,26 @@ class SourceAlbum {
   final int? trackCount;
 }
 
+class SourceArtist {
+  const SourceArtist({
+    required this.id,
+    required this.sourceId,
+    required this.name,
+    this.artwork,
+  });
+  final String id, sourceId, name;
+  final Uri? artwork;
+}
+
 class SourceSearch {
-  const SourceSearch({required this.tracks, required this.albums});
+  const SourceSearch({
+    required this.tracks,
+    required this.albums,
+    this.artists = const [],
+  });
   final List<Track> tracks;
   final List<SourceAlbum> albums;
+  final List<SourceArtist> artists;
 }
 
 abstract interface class MusicProvider {

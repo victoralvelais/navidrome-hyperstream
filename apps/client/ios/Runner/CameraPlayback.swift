@@ -15,6 +15,10 @@ final class CameraPlayback {
         var occurrence: ObjectIdentifier? = nil
         var changedAt: Double? = nil
     }
+    private struct SourceIdentity: Hashable {
+        let url: URL
+        let headers: [String: String]
+    }
     private let provider: () -> AVQueuePlayer?
     private var player: AVQueuePlayer?
     private var observers: [NSKeyValueObservation] = []
@@ -22,7 +26,7 @@ final class CameraPlayback {
     private var timer: Timer?
     private var anchor: Snapshot?
     private var segments: [CameraAudioSegment] = []
-    private var sourceKeys: [String: String] = [:]
+    private var sourceKeys: [SourceIdentity: String] = [:]
     private var requests: [String: URLRequest] = [:]
     private var downloads: [String: Task<URL, Error>] = [:]
     private var directory: URL?
@@ -97,9 +101,10 @@ final class CameraPlayback {
             ?? (item.asset as? AVURLAsset).map { URLRequest(url: $0.url) }
         guard let request, let url = request.url else {
             return Snapshot(host: point.host, source: unavailableSource, position: point.position, rate: rate,
-                            preservesPitch: preservesPitch)
+                            preservesPitch: preservesPitch, occurrence: ObjectIdentifier(item),
+                            changedAt: point.changedAt)
         }
-        let identity = url.absoluteString
+        let identity = SourceIdentity(url: url, headers: request.allHTTPHeaderFields ?? [:])
         let key = sourceKeys[identity] ?? UUID().uuidString
         sourceKeys[identity] = key
         requests[key] = request
@@ -182,6 +187,7 @@ final class CameraPlayback {
             }
             guard let task = downloads[key] else { throw CameraFailure("The soundtrack is unavailable.") }
             do { result[key] = try await task.value }
+            catch let error as CameraSourceDownload.Failure { throw error }
             catch { throw CameraFailure("The soundtrack download could not finish. Check your connection and retry saving.") }
         }
         return result
@@ -202,13 +208,7 @@ final class CameraPlayback {
                 try Task.checkCancellation()
                 try FileManager.default.moveItem(at: staging, to: target)
             } else {
-                let (temporary, response) = try await session.download(for: request)
-                defer { try? FileManager.default.removeItem(at: temporary) }
-                guard let response = response as? HTTPURLResponse, response.statusCode == 200 else {
-                    throw CameraFailure("The server could not provide the song.")
-                }
-                try Task.checkCancellation()
-                try FileManager.default.moveItem(at: temporary, to: target)
+                try await CameraSourceDownload.store(request, using: session, at: target)
             }
             return target
         }

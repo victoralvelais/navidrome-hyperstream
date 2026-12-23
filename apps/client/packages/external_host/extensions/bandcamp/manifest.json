@@ -1,0 +1,24 @@
+{
+  "name": "bandcamp",
+  "displayName": "Bandcamp",
+  "version": "1.0.0",
+  "description": "Plays your Bandcamp fan collection through the Bandcamp Subsonic API.",
+  "author": "HyperStream",
+  "type": ["metadata_provider", "download_provider"],
+  "minAppVersion": "5.3.1",
+  "permissions": {"network": ["bandcamp.com"]},
+  "settings": [
+    {
+      "key": "username",
+      "type": "string",
+      "label": "Subsonic username",
+      "description": "Generate a separate username and password under Subsonic in Bandcamp Fan Settings."
+    },
+    {
+      "key": "password",
+      "type": "string",
+      "label": "Subsonic password",
+      "secret": true
+    }
+  ]
+}

@@ -5,6 +5,7 @@ import Foundation
 @main
 struct CameraExportCheck {
     static func main() async throws {
+        try sourceResponses()
         progress("Checking native clock")
         try await playbackClock()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hyperstream-camera-check-" + UUID().uuidString)
@@ -130,6 +131,42 @@ struct CameraExportCheck {
             preconditionFailure("An unavailable source must remain a recoverable export failure")
         } catch is CameraExportError {}
         print("Camera export passed cached FLAC and AAC, malformed-source recovery, clipping, Codable retry, overlap rejection, 0.75×/1.5× source timing, seek, queue change, pauses, source-tail rounding, pitch, portrait orientation, 48 kHz AAC and both tempo modes.")
+    }
+
+    private static func sourceResponses() throws {
+        let route = "/abcdefghijklmnopqrstuvwxyz012345/mornye%3Atidal-web%2Ftidal%3A123"
+        let proxy = URL(string: "http://127.0.0.1:39000" + route)!
+        precondition(CameraSourceDownload.isPlaybackProxy(proxy))
+        precondition(!CameraSourceDownload.isPlaybackProxy(URL(string: "https://example.test" + route)!))
+        precondition(!CameraSourceDownload.isPlaybackProxy(URL(string: "http://127.0.0.1:39000/rest/stream")!))
+        func complete(_ status: Int, _ headers: [String: String], bytes: Int64) throws -> Bool {
+            let response = HTTPURLResponse(url: proxy, statusCode: status, httpVersion: "HTTP/1.1",
+                                           headerFields: headers)!
+            return try CameraSourceDownload.isComplete(response, bytes: bytes)
+        }
+        let full = try complete(206, ["Content-Range": "bytes 0-2047/2048", "Content-Length": "2048"], bytes: 2048)
+        let fullUnknownLength = try complete(200, ["Content-Type": "audio/flac"], bytes: 2048)
+        let partial = try complete(206, ["Content-Range": "bytes 0-1023/2048"], bytes: 1024)
+        let tail = try complete(206, ["Content-Range": "bytes 1024-2047/2048"], bytes: 1024)
+        precondition(full && fullUnknownLength && !partial && !tail)
+        let invalid: [(Int, [String: String], Int64)] = [
+            (200, ["Content-Length": "2048"], 1024),
+            (200, ["Content-Range": "bytes 0-1023/2048"], 1024),
+            (200, ["Content-Type": "text/html"], 1024),
+            (200, [:], 0),
+            (206, ["Content-Range": "bytes 0-2047/2048"], 1024),
+            (206, ["Content-Range": "bytes 0-1023/*"], 1024),
+            (206, ["Content-Range": "bytes 0-1024/1024"], 1025),
+            (206, [:], 2048),
+            (416, ["Content-Range": "bytes */2048"], 2048),
+        ]
+        for (status, headers, bytes) in invalid {
+            do {
+                _ = try complete(status, headers, bytes: bytes)
+                preconditionFailure("An invalid response must never enter the take cache")
+            } catch is CameraSourceDownload.Failure {}
+        }
+        print("Camera source checks passed complete and partial 206 responses, truncated and invalid responses, and loopback route detection.")
     }
 
     private static func playbackClock() async throws {

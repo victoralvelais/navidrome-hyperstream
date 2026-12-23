@@ -10,6 +10,7 @@ import 'package:just_audio/just_audio.dart';
 
 import '../models/library.dart';
 import '../models/source_reference.dart';
+import 'external_provider.dart';
 import 'external_sources.dart';
 import 'music_sources.dart';
 import 'music_provider.dart';
@@ -48,6 +49,7 @@ class PlaybackService extends BaseAudioHandler {
     Future<bool> Function(SourceReference)? verifySource,
     Future<void> Function()? resetSourcePlayback,
     SourceException? Function(SourceReference)? sourceFailure,
+    Future<void> Function(String, SourceReference)? rememberSpotifyMatch,
     ValueListenable<Map<String, SourcePlaybackInfo>>? sourcePlaybackInfo,
     PlaybackDiagnostics? diagnostics,
     AudioPlayer Function()? overlapPlayer,
@@ -63,6 +65,8 @@ class PlaybackService extends BaseAudioHandler {
        _random = random ?? Random() {
     _sourceStreamUri = sourceStreamUri ?? MusicSources.instance.streamUri;
     _sourceFailure = sourceFailure ?? MusicSources.instance.playbackFailure;
+    _rememberSpotifyMatch =
+        rememberSpotifyMatch ?? MornyeSources.instance.rememberSpotifyMatch;
     _verifySource = verifySource ?? MusicSources.instance.verifyPlayback;
     _resetSourcePlayback =
         resetSourcePlayback ?? MusicSources.instance.resetPlayback;
@@ -137,6 +141,8 @@ class PlaybackService extends BaseAudioHandler {
   final PlaybackDiagnostics diagnostics;
   final Duration sourceLoadTimeout;
   late final SourceException? Function(SourceReference) _sourceFailure;
+  late final Future<void> Function(String, SourceReference)
+  _rememberSpotifyMatch;
   late final Uri Function(SourceReference) _sourceStreamUri;
   late final Future<bool> Function(SourceReference) _verifySource;
   late final Future<void> Function() _resetSourcePlayback;
@@ -253,6 +259,32 @@ class PlaybackService extends BaseAudioHandler {
   _RestoredShuffleOrder? _restoredOrder;
   NavidromeClient? _queueClient;
   PlaybackSnapshot? _retrySnapshot;
+
+  SpotifyMatchChoiceRequired? get recordingChoice {
+    final snapshot = _retrySnapshot;
+    if (_disposed || error.value == null || snapshot == null) return null;
+    final source = snapshot.tracks[snapshot.index].source;
+    if (source == null) return null;
+    final failure = _sourceFailure(source);
+    return failure is SpotifyMatchChoiceRequired &&
+            failure.track.identity == source.identity &&
+            error.value == failure.message
+        ? failure
+        : null;
+  }
+
+  Future<void> playRecordingChoice(
+    SpotifyMatchChoiceRequired choice,
+    SourceReference selected,
+  ) async {
+    if (!identical(recordingChoice, choice)) return;
+    final epoch = _reconnectEpoch;
+    await _rememberSpotifyMatch(choice.track.trackId, selected);
+    if (epoch == _reconnectEpoch && identical(recordingChoice, choice)) {
+      await play();
+    }
+  }
+
   Timer? _reconnectTimer;
   int _reconnectEpoch = 0;
   int? _probeEpoch;
@@ -391,10 +423,17 @@ class PlaybackService extends BaseAudioHandler {
     await saving;
   }
 
-  Iterable<Track> get queueTracks => UnmodifiableListView(_listeningTracks);
+  PlaybackSnapshot? get _failedQueue =>
+      (error.value != null || _loadingRecovery) && canRetryPlayback
+      ? _retrySnapshot
+      : null;
 
-  Track? trackAt(int index) => index >= 0 && index < _listeningTracks.length
-      ? _listeningTracks[index]
+  List<Track> get _visibleTracks => _failedQueue?.tracks ?? _listeningTracks;
+
+  Iterable<Track> get queueTracks => UnmodifiableListView(_visibleTracks);
+
+  Track? trackAt(int index) => index >= 0 && index < _visibleTracks.length
+      ? _visibleTracks[index]
       : null;
 
   /// Entries before/after the selected occurrence in playback order, including
@@ -403,11 +442,15 @@ class PlaybackService extends BaseAudioHandler {
   List<int> get upcomingIndices => _queueIndices(beforeCurrent: false);
 
   List<int> _queueIndices({required bool beforeCurrent}) {
-    final current = _player.currentIndex;
+    final saved = _failedQueue;
+    final current = saved?.index ?? _player.currentIndex;
     if (current == null) return const [];
-    final order = _player.shuffleModeEnabled
-        ? _player.shuffleIndices
-        : List.generate(queue.value.length, (i) => i);
+    final shuffled =
+        saved?.shuffleOrder ??
+        (_player.shuffleModeEnabled ? _player.shuffleIndices : const <int>[]);
+    final order = shuffled.isNotEmpty
+        ? shuffled
+        : List.generate(saved?.tracks.length ?? queue.value.length, (i) => i);
     final at = order.indexOf(current);
     if (at < 0) return const [];
     return (beforeCurrent ? order.take(at) : order.skip(at + 1)).toList();
@@ -778,7 +821,14 @@ class PlaybackService extends BaseAudioHandler {
     _clips = restored?.clips ?? clips;
     _linkHistory = restored?.linkHistory ?? const {};
     _transitions = restored?.transitions ?? transitions;
-    if (shuffle) index = _random.nextInt(tracks.length);
+    final initialOrder = <int>[];
+    if (shuffle) {
+      index = _random.nextInt(tracks.length);
+      initialOrder.addAll(Iterable<int>.generate(tracks.length));
+      initialOrder.removeAt(index);
+      initialOrder.shuffle();
+      initialOrder.insert(0, index);
+    }
     final watch = Stopwatch()..start();
     diagnostics.record(
       stage: PlaybackStage.player,
@@ -810,6 +860,7 @@ class PlaybackService extends BaseAudioHandler {
           ),
           index: index,
           position: Duration.zero,
+          shuffleOrder: initialOrder,
           repeat: _player.loopMode.name,
           speed: _player.speed,
         );
@@ -818,6 +869,12 @@ class PlaybackService extends BaseAudioHandler {
     _clearListening();
     _loading = true;
     _loadingRecovery = automaticRecovery || verificationRecovery;
+    _queueCovers = _retrySnapshot!.coverArtIds;
+    final items = tracks.indexed
+        .map((entry) => _mediaItem(entry.$2, _queueCovers[entry.$1]))
+        .toList();
+    queue.add(items);
+    mediaItem.add(items[index]);
     _selectSongSettings(SongPlaybackStore.keyFor(client, tracks[index]));
     _playWhenReady = autoplay;
     _checkpointState = null;
@@ -861,19 +918,9 @@ class PlaybackService extends BaseAudioHandler {
           await _player.setLoopMode(LoopMode.off);
           if (revision != _revision) return;
         }
-        _queueCovers =
-            restored?.coverArtIds ??
-            List.unmodifiable(
-              tracks.map((track) => track.coverArt ?? coverArtId),
-            );
         _restoredOrder = _RestoredShuffleOrder(
-          restored?.shuffleOrder ?? const [],
+          restored?.shuffleOrder ?? initialOrder,
         );
-        final items = tracks.indexed
-            .map((entry) => _mediaItem(entry.$2, _queueCovers[entry.$1]))
-            .toList();
-        queue.add(items);
-        mediaItem.add(items[index]);
         final loadFailure = Completer<Duration?>();
         _loadFailure = loadFailure;
         final loadTimeout =
@@ -898,6 +945,7 @@ class PlaybackService extends BaseAudioHandler {
                         entry.$2,
                         items[entry.$1],
                         _clips[entry.$1],
+                        deferUnavailable: entry.$1 != index,
                       ),
                     )
                     .toList(),
@@ -932,10 +980,6 @@ class PlaybackService extends BaseAudioHandler {
           if (revision != _revision) return;
         }
         if (shuffle) {
-          // just_audio puts the selected random starting track first in its
-          // shuffle traversal, while retaining the collection's original order.
-          await _player.shuffle();
-          if (revision != _revision) return;
           await _player.setShuffleModeEnabled(true);
           if (revision != _revision) return;
         }
@@ -1022,11 +1066,20 @@ class PlaybackService extends BaseAudioHandler {
     NavidromeClient client,
     Track track,
     MediaItem item,
-    (int, int?)? clip,
-  ) {
-    final uri = track.source == null
-        ? client.streamUri(track.id)
-        : _sourceStreamUri(track.source!);
+    (int, int?)? clip, {
+    bool deferUnavailable = false,
+  }) {
+    final Uri uri;
+    try {
+      uri = track.source == null
+          ? client.streamUri(track.id)
+          : _sourceStreamUri(track.source!);
+    } on SourceException catch (failure) {
+      if (!deferUnavailable) rethrow;
+      // Keep this occurrence in the native queue. A disabled provider must
+      // only fail when the player actually requests that recording.
+      return _UnavailableRecording(failure, tag: item);
+    }
     final source = AudioSource.uri(uri, tag: item);
     if (clip == null) return source;
     return ClippingAudioSource(
@@ -1107,6 +1160,7 @@ class PlaybackService extends BaseAudioHandler {
               t,
               items[i],
               i == 0 && entry != null ? (entry, null) : null,
+              deferUnavailable: true,
             ),
         ]);
         if (revision != _revision || _disposed || error.value != null) return;
@@ -1497,6 +1551,13 @@ class PlaybackService extends BaseAudioHandler {
   void _publishItem() {
     if (_loading || _insertingLinks) return;
     _syncSongSettings();
+    final failed = _failedQueue;
+    if (failed != null) {
+      if (failed.index < queue.value.length) {
+        mediaItem.add(queue.value[failed.index]);
+      }
+      return;
+    }
     final index = _player.currentIndex;
     if (index != null && index >= 0 && index < queue.value.length) {
       final item = queue.value[index];
@@ -1535,12 +1596,19 @@ class PlaybackService extends BaseAudioHandler {
     } else {
       _healthyPlaybackSince = null;
     }
+    final failed = _failedQueue;
     playbackState.add(
       PlaybackState(
         controls: [
-          if (!_loading && mediaItem.value != null) MediaControl.skipToPrevious,
+          if (failed != null
+              ? _adjacentFailedIndex(failed, -1) != null
+              : !_loading && error.value == null && mediaItem.value != null)
+            MediaControl.skipToPrevious,
           playing ? MediaControl.pause : MediaControl.play,
-          if (!_loading && _player.hasNext) MediaControl.skipToNext,
+          if (failed != null
+              ? _adjacentFailedIndex(failed, 1) != null
+              : !_loading && error.value == null && _player.hasNext)
+            MediaControl.skipToNext,
           MediaControl.stop,
         ],
         systemActions: const {MediaAction.seek},
@@ -1549,14 +1617,15 @@ class PlaybackService extends BaseAudioHandler {
         updatePosition: _loading ? Duration.zero : _player.position,
         bufferedPosition: _player.bufferedPosition,
         speed: _player.speed,
-        queueIndex: _player.currentIndex,
-        shuffleMode: _player.shuffleModeEnabled
+        queueIndex: failed?.index ?? _player.currentIndex,
+        shuffleMode:
+            (failed?.shuffleOrder.isNotEmpty ?? _player.shuffleModeEnabled)
             ? AudioServiceShuffleMode.all
             : AudioServiceShuffleMode.none,
-        repeatMode: switch (_player.loopMode) {
-          LoopMode.off => AudioServiceRepeatMode.none,
-          LoopMode.one => AudioServiceRepeatMode.one,
-          LoopMode.all => AudioServiceRepeatMode.all,
+        repeatMode: switch (failed?.repeat ?? _player.loopMode.name) {
+          'one' => AudioServiceRepeatMode.one,
+          'all' => AudioServiceRepeatMode.all,
+          _ => AudioServiceRepeatMode.none,
         },
         errorCode: error.value == null ? null : 1,
         errorMessage: error.value,
@@ -2031,6 +2100,18 @@ class PlaybackService extends BaseAudioHandler {
     await _userSeek(() => _player.seek(position));
   }
 
+  int? _adjacentFailedIndex(PlaybackSnapshot saved, int direction) {
+    final count = saved.tracks.length;
+    if (count < 2) return null;
+    final order = saved.shuffleOrder;
+    final current = order.isEmpty ? saved.index : order.indexOf(saved.index);
+    if (current < 0) return null;
+    var next = current + direction;
+    if (saved.repeat == 'all') next %= count;
+    if (next < 0 || next >= count) return null;
+    return order.isEmpty ? next : order[next];
+  }
+
   @override
   Future<void> skipToNext() async {
     if (_player.hasNext) _cancelFade();
@@ -2039,7 +2120,15 @@ class PlaybackService extends BaseAudioHandler {
       await _pending;
       if (revision != _revision) return;
     }
-    if (!_loading && _player.hasNext) await _userSeek(_player.seekToNext);
+    final failed = _failedQueue;
+    if (failed != null) {
+      final index = _adjacentFailedIndex(failed, 1);
+      if (index != null) await skipToQueueItem(index);
+      return;
+    }
+    if (!_loading && error.value == null && _player.hasNext) {
+      await _userSeek(_player.seekToNext);
+    }
   }
 
   @override
@@ -2048,6 +2137,12 @@ class PlaybackService extends BaseAudioHandler {
       final revision = _revision;
       await _pending;
       if (revision != _revision) return;
+    }
+    final failed = _failedQueue;
+    if (failed != null) {
+      final index = _adjacentFailedIndex(failed, -1);
+      if (index != null) await skipToQueueItem(index);
+      return;
     }
     if (_loading || mediaItem.value == null || error.value != null) return;
     await _userSeek(() async {
@@ -2076,11 +2171,8 @@ class PlaybackService extends BaseAudioHandler {
         index += queue.value.length - length;
       }
     }
-    if (!_loading &&
-        error.value != null &&
-        _retrySnapshot != null &&
-        _queueClient != null) {
-      final saved = _retrySnapshot!;
+    final saved = _failedQueue;
+    if (saved != null) {
       if (index < 0 || index >= saved.tracks.length) return;
       await _loadQueue(
         _queueClient!,
@@ -2100,6 +2192,7 @@ class PlaybackService extends BaseAudioHandler {
           repeat: saved.repeat,
           speed: saved.speed,
         ),
+        preserveSleepTimer: true,
       );
       return;
     }
@@ -2112,7 +2205,9 @@ class PlaybackService extends BaseAudioHandler {
   Future<void> removeUpcoming(int index) => _editQueue(index, null);
 
   Future<void> _editQueue(int from, int? to) {
-    if (_strictMix || _insertingLinks) return Future.value();
+    if (_strictMix || _insertingLinks || error.value != null) {
+      return Future.value();
+    }
     final upcoming = upcomingIndices;
     if (_loading ||
         !upcoming.contains(from) ||
@@ -2281,6 +2376,20 @@ class PlaybackService extends BaseAudioHandler {
 }
 
 enum _FadeStage { idle, loading, ready, playing, handoff, unavailable }
+
+// just_audio exposes deferred byte-range requests through StreamAudioSource.
+// ignore: experimental_member_use
+class _UnavailableRecording extends StreamAudioSource {
+  _UnavailableRecording(this.failure, {required super.tag});
+
+  final SourceException failure;
+
+  @override
+  // ignore: experimental_member_use
+  Future<StreamAudioResponse> request([int? start, int? end]) async {
+    throw failure;
+  }
+}
 
 /// just_audio reshuffles during native loads. Keep the saved traversal through
 /// those loads; only an explicit user shuffle generates a fresh order.

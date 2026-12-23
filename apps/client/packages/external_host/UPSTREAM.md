@@ -5,14 +5,28 @@ Hyperstream embeds Mornye's Rust extension runtime at
 whose compatibility version is 5.3.1. This is independent of Hyperstream's app
 version. Runtime feature and minimum-version checks remain enabled.
 
-The five supported JavaScript packages are pinned in `assets/catalog.json` to
-Mornye-Extension revision `e9d2499688f77d8cbc224c1c1a1fe2ccfdb94555`. Installation
-checks both the archive SHA-256 and manifest identity. The source archives are
-not modified. `rust/src/adapter.js` adds explicit streaming/download entry points
-when loading these particular package versions. Updates require reviewing their
-contracts and updating the pinned registry together with adapter tests.
+The upstream JavaScript packages are pinned in `assets/catalog.json` to the
+[Mornye-Extension registry at `4065e4e`](https://github.com/mornyeapp/Mornye-Extension/blob/4065e4e5449dc3ab5d58020047db2a43780e2a34/registry-unified.json).
+The pins are Spotify Web 1.10.9, Amazon Music 2.3.24, Tidal 1.2.23, Qobuz 1.2.31,
+YouTube Music 2.4.10, SoundCloud 1.0.16, and Deezer 1.3.13. Installation checks
+the archive SHA-256, manifest identity, and runtime compatibility.
+`rust/src/adapter.js` adds streaming and download entry points at load time.
+Recheck those contracts when updating the pins.
 
-SoundCloud 1.0.15 uses its public web client bootstrap and direct SoundCloud media;
+Spotify's manifest allows `itunes.apple.com` for its new podcast metadata
+fallback. SoundCloud adds artist albums. Six packages, including Spotify, expose an
+explicit/clean edition preference for equivalent search results. Spotify's
+registry minimum is 4.3.0 and its manifest minimum is 4.2.3. Both run under the
+embedded compatibility version 5.3.1.
+
+HyperStream also ships its own Bandcamp extension for the fan-collection
+Subsonic API. Its source is in `extensions/bandcamp`. Run
+`python tools/package_bandcamp.py` from the repository root after editing
+the source. This rebuilds the bundled archive and updates its SHA-256 in the
+catalog. Installing it uses the same digest and manifest checks as installing
+an upstream package. [Bandcamp API announcement](https://blog.bandcamp.com/2026/07/16/discover-improvements-and-subsonic-implementation/)
+
+SoundCloud 1.0.16 uses its public web client bootstrap and direct SoundCloud media;
 it does not declare a signed gateway session or user configuration. The adapter
 retains exact upload IDs, adds playback-availability metadata, hydrates abbreviated
 playlist records in their original positions and fails incomplete collections.
@@ -25,18 +39,34 @@ Hyperstream's separate MP3 320/SMB import. No provider session or stream URL is
 committed or stored in the playback queue. Long HLS-only sets can take longer to
 start because they require preparation; the existing operation limits still apply.
 
-YouTube Music 2.4.7 accepts regular YouTube video IDs as well as music searches.
+YouTube Music 2.4.10 accepts regular YouTube video IDs as well as music searches.
 General searches combine its general and Videos categories because creator
 uploads may be omitted from the general response. The adapter retains creator
 metadata and exact upload IDs, deduplicates category overlap, bounds the merged
-list, and preserves explicit category requests. The app supplies relevance ranking.
+list, and preserves specific category requests. The adapter applies upstream
+explicit/clean ordering across the merged categories when available. The app
+supplies relevance ranking.
 The adapter reads pasted-video metadata synchronously, preserves repeated playlist
 entries across continuation pages, and rejects interrupted pagination. Native
-playback prefers direct M4A with the resolver's public request headers. Opus or
-blocked direct streams use the extension downloader and a temporary AAC playback
-copy when needed. Imports use the original downloaded audio for MP3 conversion.
+playback prefers direct M4A audio with the resolver's public request headers.
+Video containers, Opus, and failed direct streams use the extension downloader
+and a temporary AAC playback copy when needed. The new Preferred format setting
+controls the extension downloader's Opus/M4A preference for staged playback and
+imports. Imports use the downloaded audio for MP3 conversion.
 The YouTube package does not declare the signed-session verification used by
 Tidal/Qobuz; its optional token settings remain in Configure.
+
+Amazon Music and Deezer expose their upstream catalog search and recording
+matches. Their signed-session flow runs before matching and audio access. Audio
+uses each extension's staged downloader for unprotected media authorized by its
+resolver. A protected or unavailable recording can fall through to another
+source when resolving Spotify playback. Results depend on each provider's
+catalog, availability, and session.
+
+The catalog lists the earlier shipped pins in each provider's
+`previous_versions`, including Tidal 1.2.14 and 1.2.19. Earlier installations
+remain usable while the new package is downloaded and validated. Settings,
+enabled state, and source preferences use the same provider ID across versions.
 
 The host uses Mornye's network permissions, QuickJS limits, encrypted storage,
 signed sessions, file grants, cancellation and FFmpeg command registry. File

@@ -7,6 +7,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../models/library.dart';
+import '../../models/source_reference.dart';
+import '../../services/external_provider.dart';
 import '../../services/music_link.dart';
 import '../../services/music_provider.dart';
 import '../../services/music_sources.dart';
@@ -21,6 +23,7 @@ import '../library/cover_art.dart';
 import '../playlists/playlist_mix_editor.dart';
 import '../player/player_controls.dart';
 import '../settings/music_source_settings.dart';
+import 'bandcamp_link_action.dart';
 import 'music_link_result.dart';
 import 'source_import_action.dart';
 
@@ -30,15 +33,18 @@ class ExternalMusicPage extends StatefulWidget {
     required this.client,
     required this.playback,
     this.album,
+    this.artist,
     this.sources,
     this.searchQuery,
     this.refreshRevision = 0,
     this.showTracks = true,
     this.showAlbums = true,
+    this.showArtists = true,
   });
   final NavidromeClient client;
   final PlaybackService playback;
   final SourceAlbum? album;
+  final SourceArtist? artist;
   final MusicSources? sources;
 
   /// When supplied, render slivers under the shared library search controls.
@@ -46,6 +52,7 @@ class ExternalMusicPage extends StatefulWidget {
   final int refreshRevision;
   final bool showTracks;
   final bool showAlbums;
+  final bool showArtists;
   @override
   State<ExternalMusicPage> createState() => _ExternalMusicPageState();
 }
@@ -63,10 +70,18 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
   String? error;
   List<Track> tracks = [];
   List<SourceAlbum> albums = [];
+  List<SourceArtist> artists = [];
+
+  String? get _collectionSource =>
+      widget.album?.sourceId ?? widget.artist?.sourceId;
+  bool get _searching => _collectionSource == null;
+  bool get _showsBandcamp =>
+      sources.onlineSources.any((source) => source.id == bandcampSourceId) &&
+      (sources.searchSource == null ||
+          sources.searchSource == bandcampSourceId);
 
   /// Links open through their owning source, whichever source is selected.
-  PastedLink? get _link =>
-      widget.album == null ? PastedLink.parse(query.text) : null;
+  PastedLink? get _link => _searching ? PastedLink.parse(query.text) : null;
   int _linkRefresh = 0;
 
   @override
@@ -89,8 +104,7 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
   }
 
   void _sourceChanged() {
-    final signature =
-        '${widget.album?.sourceId ?? ''}|${sources.searchSignature}';
+    final signature = '${_collectionSource ?? ''}|${sources.searchSignature}';
     if (sourceSignature == signature) return;
     sourceSignature = signature;
     ++revision;
@@ -98,20 +112,18 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
     _stopSearch();
     provider?.close();
     try {
-      provider = sources.hasProviders && widget.album != null
-          ? sources.providerById(widget.album?.sourceId)
-          : null;
+      provider = !_searching ? sources.providerById(_collectionSource) : null;
     } on SourceException {
       provider = null;
     }
     setState(() {
       tracks = [];
       albums = [];
+      artists = [];
       error = sources.error;
       busy = false;
     });
-    if (sources.hasProviders &&
-        (widget.album != null || query.text.trim().isNotEmpty)) {
+    if (sources.hasProviders && (!_searching || query.text.trim().isNotEmpty)) {
       unawaited(_load());
     }
   }
@@ -123,10 +135,11 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
     if (!sources.hasProviders) return;
     final current = ++revision;
     final text = query.text.trim();
-    if (widget.album == null && text.isEmpty) {
+    if (_searching && text.isEmpty) {
       setState(() {
         tracks = [];
         albums = [];
+        artists = [];
         busy = false;
         error = null;
       });
@@ -136,6 +149,7 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
       setState(() {
         tracks = [];
         albums = [];
+        artists = [];
         busy = false;
         error = null;
         ++_linkRefresh;
@@ -146,7 +160,7 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
       busy = true;
       error = null;
     });
-    if (widget.album == null) {
+    if (_searching) {
       final session = OnlineSearch(sources, text);
       search = session;
       session.addListener(_searchUpdated);
@@ -162,9 +176,19 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
     }
     try {
       final album = widget.album;
-      Future<SourceSearch> load() async => album == null
-          ? await source.search(text)
-          : SourceSearch(tracks: await source.album(album), albums: const []);
+      Future<SourceSearch> load() async {
+        if (album != null) {
+          return SourceSearch(
+            tracks: await source.album(album),
+            albums: const [],
+          );
+        }
+        return SourceSearch(
+          tracks: const [],
+          albums: await (source as MornyeProvider).artistAlbums(widget.artist!),
+        );
+      }
+
       final result = sources.extensions == null
           ? await load()
           : await sources.extensions!.withVerification(
@@ -196,6 +220,7 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
     setState(() {
       tracks = [];
       albums = [];
+      artists = [];
       error = null;
       busy = query.text.trim().isNotEmpty && _link == null;
     });
@@ -209,6 +234,7 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
     setState(() {
       tracks = search!.tracks;
       albums = search!.albums;
+      artists = search!.artists;
       busy = search!.busy;
       error = search!.error;
     });
@@ -265,8 +291,7 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
   }
 
   Widget? _sourcePicker() {
-    return widget.album == null &&
-            sources.extensions?.enabled.isNotEmpty == true
+    return _searching && sources.extensions?.enabled.isNotEmpty == true
         ? Padding(
             padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
             child: DropdownButtonFormField<String>(
@@ -314,8 +339,41 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
         ),
       );
 
+  Widget _trackSubtitle(Track track) {
+    final source = track.source!;
+    final artist = source.available
+        ? track.artist
+        : '${track.artist} · Unavailable';
+    if (source.alternates.isEmpty) {
+      return Text(artist, maxLines: 1, overflow: TextOverflow.ellipsis);
+    }
+
+    final names = {
+      for (final entry in sources.onlineSources) entry.id: entry.name,
+    };
+    final sourceIds = [
+      source.sourceId,
+      ...source.alternates.map((ref) => ref.sourceId),
+    ];
+    final sourceNames =
+        sourceIds.map((id) => names[id] ?? musicSourceName(id)).toList()
+          ..sort();
+    final count = '${sourceIds.length} sources';
+    final details = '$count: ${sourceNames.join(', ')}';
+    return Tooltip(
+      message: details,
+      excludeFromSemantics: true,
+      child: Text(
+        '$count · $artist',
+        semanticsLabel: '$artist. $details',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+    );
+  }
+
   List<Widget> _results() => [
-    if (_link case final link? when sources.hasProviders)
+    if (_link case final link?)
       MusicLinkResult(
         key: ValueKey('music-link:${query.text.trim()}'),
         link: link,
@@ -332,11 +390,29 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
         ),
       ),
       TextButton(onPressed: _settings, child: const Text('Music sources')),
-    ] else if (widget.album == null && query.text.trim().isEmpty)
+    ] else if (_searching && query.text.trim().isEmpty)
       const Padding(
         padding: EdgeInsets.all(24),
         child: Text(
           'Search songs and albums, or paste a public music link. Download the songs you like to your remote folder.',
+        ),
+      ),
+    if (_searching &&
+        _link == null &&
+        _showsBandcamp &&
+        query.text.trim().isNotEmpty)
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            onPressed: () => openBandcampPage(
+              context,
+              Uri.https('bandcamp.com', '/search', {'q': query.text.trim()}),
+            ),
+            icon: const AppIcon(Icons.open_in_new_rounded),
+            label: const Text('Search public Bandcamp catalog'),
+          ),
         ),
       ),
     if (error != null)
@@ -397,13 +473,7 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
         enabled: track.source!.available,
         leading: _artwork(track.source!.sourceId, track.source?.artwork, 48),
         title: Text(track.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-        subtitle: Text(
-          track.source!.available
-              ? track.artist
-              : '${track.artist} · Unavailable',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
+        subtitle: _trackSubtitle(track),
         onTap: track.source!.available ? () => _play(track) : null,
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
@@ -441,6 +511,24 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
           ),
         ),
       ),
+    if (widget.showArtists && artists.isNotEmpty) _heading('Artists'),
+    for (final artist in widget.showArtists ? artists : <SourceArtist>[])
+      ListTile(
+        leading: _artwork(artist.sourceId, artist.artwork, 56),
+        title: Text(artist.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+        trailing: const AppIcon(Icons.chevron_right_rounded),
+        onTap: () => Navigator.push(
+          context,
+          MaterialPageRoute<void>(
+            builder: (_) => ExternalMusicPage(
+              client: widget.client,
+              playback: widget.playback,
+              artist: artist,
+              sources: sources,
+            ),
+          ),
+        ),
+      ),
     if (search case final session?) ...[
       if (session.pending.isNotEmpty)
         Padding(
@@ -462,7 +550,8 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  '${issue.source.name} ${issue.verificationProvider == null ? 'could not load results' : 'needs verification'}',
+                  issue.message ??
+                      '${issue.source.name} ${issue.verificationProvider == null ? 'could not load results' : 'needs verification'}',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ),
@@ -482,9 +571,11 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
         error == null &&
         (search?.issues.isEmpty ?? true) &&
         sources.hasProviders &&
-        query.text.trim().isNotEmpty &&
+        ((!_searching && widget.artist != null) ||
+            query.text.trim().isNotEmpty) &&
         (!widget.showTracks || tracks.isEmpty) &&
-        (!widget.showAlbums || albums.isEmpty))
+        (!widget.showAlbums || albums.isEmpty) &&
+        (!widget.showArtists || artists.isEmpty))
       const Padding(
         padding: EdgeInsets.all(24),
         child: Text('No online matches.'),
@@ -493,7 +584,9 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
 
   Widget _embedded() => SliverMainAxisGroup(
     slivers: [
-      if (widget.showTracks || widget.showAlbums) ...[
+      if (widget.showTracks ||
+          widget.showAlbums ||
+          (widget.showArtists && _showsBandcamp)) ...[
         SliverToBoxAdapter(child: _heading('Online · ${sources.searchLabel}')),
         if (busy) const SliverToBoxAdapter(child: LinearProgressIndicator()),
         SliverList.list(children: _results()),
@@ -510,7 +603,7 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
             child: Column(
               children: [
                 FloatingTopBar(
-                  title: widget.album?.title ?? 'Online',
+                  title: widget.album?.title ?? widget.artist?.name ?? 'Online',
                   leading: IconButton(
                     tooltip: 'Back',
                     onPressed: () => Navigator.pop(context),
@@ -523,7 +616,7 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
                   ),
                 ),
                 ?_sourcePicker(),
-                if (widget.album == null && sources.hasProviders)
+                if (_searching && sources.hasProviders)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
                     child: GlassSurface(

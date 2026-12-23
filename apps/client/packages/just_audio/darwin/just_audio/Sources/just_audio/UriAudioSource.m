@@ -49,24 +49,18 @@
         item = [[IndexedPlayerItem alloc] initWithAsset:asset];
     } else {
         if (_headers) {
+            BOOL usesDedicatedUserAgent = NO;
             // Use user-agent key if it is the only header and the API is supported.
             if ([_headers count] == 1) {
                 if (@available(macOS 13.0, iOS 16.0, *)) {
-                    NSString *userAgent = _headers[@"User-Agent"];
-                    if (userAgent) {
-                        [_headers removeObjectForKey:@"User-Agent"];
-                    } else {
-                        userAgent = _headers[@"user-agent"];
-                        if (userAgent) {
-                            [_headers removeObjectForKey:@"user-agent"];
-                        }
-                    }
+                    NSString *userAgent = _headers[@"User-Agent"] ?: _headers[@"user-agent"];
                     if (userAgent) {
                         assetOptions[AVURLAssetHTTPUserAgentKey] = userAgent;
+                        usesDedicatedUserAgent = YES;
                     }
                 }
             }
-            if ([_headers count] > 0) {
+            if (!usesDedicatedUserAgent) {
                 assetOptions[@"AVURLAssetHTTPHeaderFieldsKey"] = _headers;
             }
         }

@@ -298,12 +298,13 @@ void main() {
     await f.close(tester);
   });
   testWidgets(
-    'Play can recover a load that failed before publishing a media item',
+    'Play retries the selected track when the initial native load fails',
     (tester) async {
       final f = _Recovery();
       f.player.failNextPause = true;
       await f.playback.playAlbum(f.client, continuityTracks, 1);
-      expect(f.playback.mediaItem.value, isNull);
+      expect(f.player.currentIndex, isNull);
+      expect(f.playback.mediaItem.value?.id, continuityTracks[1].id);
       expect(f.playback.canRetryPlayback, isTrue);
       await tester.pumpWidget(
         MaterialApp(
@@ -321,6 +322,110 @@ void main() {
       await f.close(tester);
     },
   );
+
+  for (final (initialIndex, enabled, disabled, control, unavailable) in [
+    (
+      0,
+      'Next track',
+      'Previous track',
+      MediaControl.skipToNext,
+      MediaControl.skipToPrevious,
+    ),
+    (
+      2,
+      'Previous track',
+      'Next track',
+      MediaControl.skipToPrevious,
+      MediaControl.skipToNext,
+    ),
+  ]) {
+    testWidgets(
+      '$enabled can leave an initial failure without a native index',
+      (tester) async {
+        final f = _Recovery();
+        f.player.failNextPause = true;
+        await f.playback.playAlbum(f.client, continuityTracks, initialIndex);
+        expect(f.player.currentIndex, isNull);
+        expect(
+          f.playback.mediaItem.value?.title,
+          continuityTracks[initialIndex].title,
+        );
+        expect(
+          f.playback.playbackState.value.controls,
+          allOf(contains(control), isNot(contains(unavailable))),
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: PlayerControls(playback: f.playback, client: f.client),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        IconButton trackButton(String tooltip) => tester.widget<IconButton>(
+          find.byWidgetPredicate(
+            (w) => w is IconButton && w.tooltip == tooltip,
+          ),
+        );
+        expect(trackButton(disabled).onPressed, isNull);
+        expect(trackButton(enabled).onPressed, isNotNull);
+        await tester.tap(find.byTooltip(enabled));
+        await tester.pumpAndSettle();
+        expect(f.player.currentIndex, 1);
+        expect(f.player.position, Duration.zero);
+        expect(f.player.playing, isTrue);
+        expect(f.playback.error.value, isNull);
+        expect(f.playback.queue.value.map((item) => item.id), [
+          'one',
+          'two',
+          'one',
+        ]);
+        await f.close(tester);
+      },
+    );
+  }
+
+  for (final (startingIndex, previous, expectedIndex) in [
+    (2, true, 1),
+    (2, false, 0),
+    (1, true, 0),
+    (0, false, 1),
+  ]) {
+    testWidgets('${previous ? 'Previous' : 'Next'} from failed shuffled index '
+        '$startingIndex plays index $expectedIndex in repeat-all order', (
+      tester,
+    ) async {
+      final f = _Recovery();
+      final ping = Completer<void>();
+      f.client.pingGate = ping;
+      f.store.value = savedQueue(index: startingIndex, order: [1, 2, 0]);
+      await f.failPlay();
+      await tester.pump(const Duration(seconds: 2));
+      expect(f.client.pings, 1);
+
+      if (previous) {
+        await f.playback.skipToPrevious();
+      } else {
+        await f.playback.skipToNext();
+      }
+      expect(f.player.currentIndex, expectedIndex);
+      expect(f.player.position, Duration.zero);
+      expect(f.player.playing, isTrue);
+      expect(f.player.shuffleIndices, [1, 2, 0]);
+      expect(
+        f.playback.mediaItem.value?.title,
+        continuityTracks[expectedIndex].title,
+      );
+      expect(f.playback.error.value, isNull);
+
+      ping.complete();
+      await tester.pump(const Duration(seconds: 30));
+      expect(f.player.currentIndex, expectedIndex);
+      expect(f.player.playCalls, 1);
+      expect(f.playback.reconnecting, isFalse);
+      await f.close(tester);
+    });
+  }
 
   testWidgets('the visible Play button retries an errored restored queue', (
     tester,

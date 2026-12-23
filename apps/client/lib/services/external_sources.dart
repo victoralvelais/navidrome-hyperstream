@@ -21,11 +21,38 @@ import 'source_verification.dart';
 import 'playback_diagnostics.dart';
 import '../models/source_reference.dart';
 
+part 'external_source_updates.dart';
+
+enum StreamingQuality {
+  auto('Auto'),
+  high('256 kbps or better'),
+  veryHigh('320 kbps or better'),
+  lossless('Lossless');
+
+  const StreamingQuality(this.label);
+  final String label;
+
+  bool accepts(Map result) {
+    if (this == auto) return true;
+    if (['flac', 'alac'].contains(result['codec']?.toString().toLowerCase()) ||
+        result['format']?.toString().toLowerCase() == 'flac') {
+      return true;
+    }
+    final rate = result['bitrate_kbps'];
+    return this != lossless &&
+        rate is num &&
+        rate <= 10000 &&
+        rate >= (this == high ? 256 : 320);
+  }
+}
+
 class MornyeExtension {
   MornyeExtension(Map<String, dynamic> value)
     : id = value['id'] as String,
       name = value['display_name'] as String,
-      version = value['version'] as String,
+      version = (value['installed_version'] ?? value['version']) as String,
+      pinnedVersion = value['version'] as String,
+      rolledBackFrom = value['rolled_back_from'] as String?,
       url = Uri.parse(value['download_url'] as String),
       checksum = value['sha256'] as String,
       audio = value['audio'] == true,
@@ -35,12 +62,23 @@ class MornyeExtension {
   final String id, name, version, checksum;
   final Uri url;
   final bool audio, configurable, installed, enabled;
-  bool get requiresVerification => ['qobuz-web', 'tidal-web'].contains(id);
+  final String pinnedVersion;
+  final String? rolledBackFrom;
+  bool get updateAvailable =>
+      installed && _compareRelease(version, pinnedVersion) < 0;
+  bool get requiresVerification =>
+      const {'qobuz-web', 'tidal-web', 'amazon', 'deezer'}.contains(id);
 }
 
 class ProviderVerificationRequired extends SourceException {
-  ProviderVerificationRequired(this.providerId, {String? name})
-    : super('${name ?? 'This source'} needs verification to continue.');
+  ProviderVerificationRequired(
+    this.providerId, {
+    String? name,
+    String detail = '',
+  }) : super(
+         '${name ?? 'This source'} needs verification to continue.',
+         facts: PlaybackFailureFacts.read('verification_required $detail'),
+       );
   final String providerId;
 }
 
@@ -50,6 +88,8 @@ class MornyeSources extends ChangeNotifier {
   MornyeSources({
     Future<dynamic> Function(Map<String, dynamic>)? native,
     Future<Directory> Function()? directory,
+    Future<List<int>> Function(Uri)? packageBytes,
+    Future<List<int>> Function(Uri)? registryBytes,
     Future<String?> Function(String)? read,
     Future<void> Function(String, String)? write,
     Future<String> Function(Uri, String)? authenticate,
@@ -57,6 +97,10 @@ class MornyeSources extends ChangeNotifier {
   }) : _native = native ?? callMornye,
        diagnostics = diagnostics ?? PlaybackDiagnostics.instance,
        _directory = directory ?? getApplicationSupportDirectory,
+       _packageBytes = packageBytes ?? _readPackageBytes,
+       _registryBytes =
+           registryBytes ??
+           ((url) => _readPackageBytes(url, maxSize: 512 * 1024)),
        _authenticate =
            authenticate ??
            ((url, scheme) => FlutterWebAuth2.authenticate(
@@ -74,14 +118,64 @@ class MornyeSources extends ChangeNotifier {
   final PlaybackDiagnostics diagnostics;
   final Future<dynamic> Function(Map<String, dynamic>) _native;
   final Future<Directory> Function() _directory;
+  final Future<List<int>> Function(Uri) _packageBytes, _registryBytes;
+  final updateStatus = <String, String>{};
+  Future<void>? _checking;
+  Timer? _updateTimer;
+  bool get checkingUpdates => _checking != null;
   final Future<String?> Function(String) _read;
   final Future<void> Function(String, String) _write;
   final Future<String> Function(Uri, String) _authenticate;
   static const _masterKey = 'hyperstream.mornye.master.v1';
   static const _choicesKey = 'hyperstream.mornye.choices.v1';
+
+  String _matchKey(String spotifyTrackId) =>
+      'hyperstream.spotify-match.v1.${sha256.convert(utf8.encode(spotifyTrackId))}';
+
+  Future<SourceReference?> rememberedSpotifyMatch(String spotifyTrackId) async {
+    try {
+      final raw = await _read(_matchKey(spotifyTrackId));
+      if (raw == null) return null;
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+      final match = SourceReference.fromJson(data);
+      return _canPlayMatch(match) ? match : null;
+    } on Object {
+      // Normal matching is still available if this device preference is unreadable.
+      return null;
+    }
+  }
+
+  bool _canPlayMatch(SourceReference candidate) =>
+      candidate.available &&
+      candidate.trackId.trim().isNotEmpty &&
+      enabled.any((e) => e.audio && candidate.sourceId == 'mornye:${e.id}');
+
+  Future<void> rememberSpotifyMatch(
+    String spotifyTrackId,
+    SourceReference candidate,
+  ) async {
+    if (spotifyTrackId.isEmpty || !_canPlayMatch(candidate)) {
+      throw const SourceException('This recording is no longer available.');
+    }
+    final key = _matchKey(spotifyTrackId);
+    final value = jsonEncode({
+      'sourceId': candidate.sourceId,
+      'trackId': candidate.trackId,
+    });
+    try {
+      await _write(key, value);
+      if (await _read(key) != value) throw const FormatException();
+    } on Object {
+      throw const SourceException(
+        'Could not save this recording choice. Try again.',
+      );
+    }
+  }
+
   List<MornyeExtension> extensions = [];
   String? selected;
   String? audioProvider;
+  StreamingQuality streamingQuality = StreamingQuality.auto;
   String? error;
   String? busy;
   final issue = ValueNotifier<String?>(null);
@@ -91,9 +185,12 @@ class MornyeSources extends ChangeNotifier {
   Directory? root;
   Future<void>? _initializing;
   bool _ready = false;
+  bool _disposed = false;
   Timer? _pump;
   bool _pumping = false;
   int _operations = 0;
+  int _catalogRequest = 0;
+  int _appliedCatalogRequest = 0;
   int revision = 0;
 
   Iterable<MornyeExtension> get enabled => extensions.where((e) => e.enabled);
@@ -108,7 +205,7 @@ class MornyeSources extends ChangeNotifier {
   Future<void> restore() =>
       _initializing ??= _restore().whenComplete(() => _initializing = null);
   Future<void> _restore() async {
-    if (_ready) return;
+    if (_disposed || _ready) return;
     var failure = 'Music source storage could not open. Try again.';
     try {
       final support = await _directory();
@@ -140,13 +237,24 @@ class MornyeSources extends ChangeNotifier {
       final choices = await _read(_choicesKey);
       if (choices != null) {
         final value = jsonDecode(choices) as Map<String, dynamic>;
+        streamingQuality =
+            StreamingQuality.values
+                .where((q) => q.name == value['quality'])
+                .firstOrNull ??
+            StreamingQuality.auto;
         selected = value['catalog'] as String?;
         audioProvider = value['audio'] as String?;
       }
       _ready = true;
       failure = 'The music extension catalog could not load. Try again.';
       await refresh();
+      if (_disposed) return;
       error = null;
+      _updateTimer ??= Timer.periodic(
+        const Duration(hours: 12),
+        (_) => unawaited(checkUpdates()),
+      );
+      unawaited(_startUpdateCheck(refreshCatalog: false));
     } on SourceException catch (exception) {
       _ready = false;
       error = exception.message;
@@ -154,11 +262,15 @@ class MornyeSources extends ChangeNotifier {
       _ready = false;
       error = failure;
     }
-    notifyListeners();
+    if (!_disposed) notifyListeners();
   }
 
   Future<void> refresh() async {
-    extensions = ((await _native({'op': 'list'})) as List)
+    final request = ++_catalogRequest;
+    final catalog = (await _native({'op': 'list'})) as List;
+    if (_disposed || request < _appliedCatalogRequest) return;
+    _appliedCatalogRequest = request;
+    extensions = catalog
         .map((e) => MornyeExtension(Map<String, dynamic>.from(e as Map)))
         .toList();
     if (selected != null && !has(selected!)) selected = enabled.firstOrNull?.id;
@@ -173,6 +285,7 @@ class MornyeSources extends ChangeNotifier {
   Future<void> choose({
     String? catalog,
     String? audio,
+    StreamingQuality? quality,
     bool legacy = false,
   }) async {
     final nextCatalog = legacy ? null : catalog ?? selected;
@@ -184,28 +297,34 @@ class MornyeSources extends ChangeNotifier {
         !enabled.any((e) => e.id == nextAudio && e.audio)) {
       throw const SourceException('Choose an enabled audio provider.');
     }
-    final raw = jsonEncode({'catalog': nextCatalog, 'audio': nextAudio});
+    final raw = jsonEncode({
+      'catalog': nextCatalog,
+      'audio': nextAudio,
+      'quality': (quality ?? streamingQuality).name,
+    });
     await _write(_choicesKey, raw);
     if (await _read(_choicesKey) != raw) {
       throw const SourceException('Could not save your provider selection.');
     }
     selected = nextCatalog;
     audioProvider = nextAudio;
+    streamingQuality = quality ?? streamingQuality;
     revision++;
     notifyListeners();
   }
 
-  Future<void> install(MornyeExtension extension) async {
-    if (busy != null) return;
-    busy = extension.id;
-    error = null;
-    notifyListeners();
-    Directory? temp;
+  static Future<List<int>> _readPackageBytes(
+    Uri url, {
+    int maxSize = 16 * 1024 * 1024,
+  }) async {
+    if (url.scheme == 'asset') {
+      final data = await rootBundle.load(url.path);
+      if (data.lengthInBytes > maxSize) throw const FormatException();
+      return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+    }
     final client = http.Client();
     try {
-      temp = await Directory('${root!.path}/downloads').createTemp('install-');
-      final request = http.Request('GET', extension.url)
-        ..followRedirects = false;
+      final request = http.Request('GET', url)..followRedirects = false;
       final response = await client
           .send(request)
           .timeout(const Duration(seconds: 30));
@@ -214,24 +333,82 @@ class MornyeSources extends ChangeNotifier {
       await for (final chunk in response.stream.timeout(
         const Duration(seconds: 30),
       )) {
+        if (bytes.length + chunk.length > maxSize) {
+          throw const FormatException();
+        }
         bytes.addAll(chunk);
-        if (bytes.length > 16 * 1024 * 1024) throw const FormatException();
       }
-      if (sha256.convert(bytes).toString() != extension.checksum) {
+      return bytes;
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<void> _installVerifiedPackage(
+    MornyeExtension extension, {
+    _RegistryRelease? release,
+  }) async {
+    final temp = await Directory('${root!.path}/downloads')
+        .createTemp('install-');
+    try {
+      final bytes = await _packageBytes(release?.url ?? extension.url);
+      if (_disposed) return;
+      if (sha256.convert(bytes).toString() !=
+          (release?.digest ?? extension.checksum)) {
         throw const FormatException();
       }
       final file = File('${temp.path}/provider.sflx');
       await file.writeAsBytes(bytes, flush: true);
-      await execute({'op': 'install', 'id': extension.id, 'path': file.path});
-      await refresh();
-      await choose(catalog: extension.id);
-    } on Object {
-      error = 'Could not install the verified provider package. Check your connection and try again.';
+      await _native({
+        'op': 'install',
+        'id': extension.id,
+        'path': file.path,
+        if (release != null)
+          'update': {'version': release.version, 'sha256': release.digest},
+      });
     } finally {
-      client.close();
-      if (temp != null && await temp.exists()) {
-        await temp.delete(recursive: true);
-      }
+      await temp.delete(recursive: true);
+    }
+  }
+
+  void _setUpdateStatus(String id, String text) {
+    if (_disposed) return;
+    updateStatus[id] = text;
+    notifyListeners();
+  }
+
+  Future<void> checkUpdates() => _startUpdateCheck(refreshCatalog: true);
+
+  Future<void> _startUpdateCheck({required bool refreshCatalog}) {
+    if (!_ready || _disposed) return Future.value();
+    final checking = _checking;
+    if (checking != null) return checking;
+    final future =
+        Future.microtask(
+          () => _checkInstalledUpdates(this, refreshCatalog: refreshCatalog),
+        ).whenComplete(() {
+          _checking = null;
+          if (!_disposed) notifyListeners();
+        });
+    _checking = future;
+    notifyListeners();
+    return future;
+  }
+
+  Future<void> install(MornyeExtension extension) async {
+    if (busy != null) return;
+    busy = extension.id;
+    error = null;
+    notifyListeners();
+    try {
+      await _installVerifiedPackage(extension);
+      await refresh();
+      if (!extension.installed) await choose(catalog: extension.id);
+    } on Object {
+      error = extension.url.scheme == 'asset'
+          ? 'Could not install the bundled provider package. Try installing it again.'
+          : 'Could not install the verified provider package. Check your connection and try again.';
+    } finally {
       busy = null;
       notifyListeners();
     }
@@ -271,22 +448,29 @@ class MornyeSources extends ChangeNotifier {
       'hyperstreamDownload' => PlaybackStage.download,
       _ => PlaybackStage.provider,
     };
-    void record(PlaybackOutcome outcome, [String? detail, Object? failures]) =>
-        diagnostics.record(
-          stage: stage,
-          outcome: outcome,
-          sourceId: 'mornye:${providerId ?? 'unknown'}',
-          extensionVersion: extensions
-              .where((e) => e.id == providerId)
-              .firstOrNull
-              ?.version,
-          elapsedMs: watch.elapsedMilliseconds,
-          privateError: detail,
-          operation: operation,
-          recording: recording,
-          method: request['method'] as String?,
-          privateProviderFailures: failures,
-        );
+    void record(
+      PlaybackOutcome outcome, {
+      String? detail,
+      Object? failures,
+      AvailabilityFailureOrigin? origin,
+    }) => diagnostics.record(
+      stage: stage,
+      outcome: outcome,
+      sourceId: 'mornye:${providerId ?? 'unknown'}',
+      extensionVersion: extensions
+          .where((e) => e.id == providerId)
+          .firstOrNull
+          ?.version,
+      elapsedMs: watch.elapsedMilliseconds,
+      privateError: detail,
+      operation: operation,
+      availabilityFailureOrigin: request['method'] == 'checkAvailability'
+          ? origin
+          : null,
+      recording: recording,
+      method: request['method'] as String?,
+      privateProviderFailures: failures,
+    );
     record(PlaybackOutcome.started);
     var finished = false;
     _operations++;
@@ -314,53 +498,56 @@ class MornyeSources extends ChangeNotifier {
           result['success'] != false &&
           result['needs_verification'] != true &&
           result['available'] == false) {
-        final detail = result['reason'] is String
-            ? result['reason'] as String
-            : '';
+        final detail = _failureDetail(result);
         final facts = PlaybackFailureFacts.read(detail);
-        if ((!facts.reasons.contains('unclassified-error') &&
-                !facts.allowsAudioFallback) ||
-            result['skip_fallback'] == true) {
-          record(PlaybackOutcome.failed, detail);
-          await _checkVerification(providerId);
+        if (result['skip_fallback'] == true ||
+            facts.reasons.any(
+              (r) => r != 'unclassified-error' && r != 'no-matching-recording',
+            )) {
+          record(
+            PlaybackOutcome.failed,
+            detail: detail,
+            origin: AvailabilityFailureOrigin.providerResponse,
+          );
+          await _checkVerification(providerId, detail);
           throw SourceException(
             _providerFailure(providerId, detail),
-            retryable: false,
-            facts: result['skip_fallback'] == true ? null : facts,
+            retryable:
+                result['skip_fallback'] != true &&
+                facts.allowsAudioFallback &&
+                facts.retryable,
+            facts: facts,
+            skipFallback: result['skip_fallback'] == true,
           );
         }
       }
       if (result is Map &&
           (result['success'] == false ||
               result['needs_verification'] == true)) {
-        final detail = [
-          if (result['needs_verification'] == true) 'verification_required',
-          for (final key in [
-            'error_message',
-            'error',
-            'error_code',
-            'error_type',
-          ])
-            if (result[key] is String) result[key] as String,
-          if (result['provider_failures'] is List)
-            for (final failure
-                in (result['provider_failures'] as List)
-                    .take(12)
-                    .whereType<Map>())
-              for (final key in ['message', 'code'])
-                if (failure[key] is String) failure[key] as String,
-        ].join(' ');
-        record(PlaybackOutcome.failed, detail, result['provider_failures']);
-        await _checkVerification(request['id'] as String?);
+        final detail = _failureDetail(result);
+        record(
+          PlaybackOutcome.failed,
+          detail: detail,
+          failures: result['provider_failures'],
+          origin: result['session_preflight'] == true
+              ? AvailabilityFailureOrigin.sessionPreflight
+              : AvailabilityFailureOrigin.providerResponse,
+        );
+        await _checkVerification(providerId, detail);
         if (request['id'] == 'soundcloud' &&
             result['error_code'] == 'track_unavailable') {
           throw SourceException(
             'This SoundCloud upload does not offer a full playable stream. Try another upload.',
             retryable: false,
             facts: PlaybackFailureFacts.read(detail),
+            skipFallback: result['skip_fallback'] == true,
           );
         }
-        throw _providerException(providerId, detail);
+        throw _providerException(
+          providerId,
+          detail,
+          skipFallback: result['skip_fallback'] == true,
+        );
       }
       if (request['op'] == 'save_settings') {
         revision++;
@@ -369,8 +556,14 @@ class MornyeSources extends ChangeNotifier {
       record(PlaybackOutcome.ready);
       return result;
     } on MornyeHostException catch (failure) {
-      record(PlaybackOutcome.failed, failure.detail);
-      await _checkVerification(request['id'] as String?);
+      record(
+        PlaybackOutcome.failed,
+        detail: failure.detail,
+        origin: failure.detail.startsWith('signed-session-preflight: ')
+            ? AvailabilityFailureOrigin.sessionPreflight
+            : AvailabilityFailureOrigin.hostCall,
+      );
+      await _checkVerification(providerId, failure.detail);
       throw _providerException(providerId, failure.detail);
     } finally {
       finished = true;
@@ -382,20 +575,66 @@ class MornyeSources extends ChangeNotifier {
     }
   }
 
-  SourceException _providerException(String? id, String detail) {
+  static String _failureDetail(Map result) => [
+    if (result['needs_verification'] == true) 'verification_required',
+    for (final key in [
+      'reason',
+      'error_message',
+      'error',
+      'error_code',
+      'error_type',
+    ])
+      if (result[key] is String) result[key] as String,
+    if (result['provider_failures'] is List)
+      for (final failure
+          in (result['provider_failures'] as List).take(12).whereType<Map>())
+        for (final key in ['message', 'code'])
+          if (failure[key] is String) failure[key] as String,
+  ].join(' ');
+
+  SourceException _providerException(
+    String? id,
+    String detail, {
+    bool skipFallback = false,
+  }) {
     final facts = PlaybackFailureFacts.read(detail);
     return SourceException(
       _providerFailure(id, detail),
-      retryable: facts.retryable,
+      retryable: !skipFallback && facts.retryable,
       facts: facts,
+      skipFallback: skipFallback,
     );
   }
 
   String _providerFailure(String? id, String detail) {
     final provider = id == null ? 'This provider' : name(id);
+    if (id == 'bandcamp') {
+      if (detail.contains('bandcamp_credentials_required')) {
+        return 'Add your Bandcamp Subsonic credentials in Music sources > Bandcamp > Configure.';
+      }
+      if (detail.contains('bandcamp_credentials_rejected') ||
+          detail.contains('bandcamp_catalog_unavailable')) {
+        return 'Bandcamp could not open your collection. Check your Subsonic credentials in Music sources and try again.';
+      }
+      if (detail.contains('bandcamp_stream_only')) {
+        return bandcampStreamOnlyMessage;
+      }
+    }
     // Classify known extension/runtime errors, but never surface the original
     // text: it can contain signed URLs, headers, session grants or response data.
     final reasons = PlaybackFailureFacts.read(detail).reasons;
+    if (reasons.contains('verification-required')) {
+      return '$provider needs verification. Open Home > Music sources to review verification.';
+    }
+    if (reasons.contains('rights-restricted')) {
+      return '$provider restricts access to this recording in this location or under its licensing terms.';
+    }
+    if (reasons.contains('access-rejected') ||
+        reasons.contains('request-auth-invalid') ||
+        reasons.contains('session-invalid') ||
+        reasons.contains('ticket-rejected')) {
+      return '$provider rejected access to this request. Review its verification and settings in Home > Music sources.';
+    }
     if (reasons.contains('rate-limited')) {
       return '$provider is limiting requests. Wait a little before retrying, or choose another source.';
     }
@@ -406,12 +645,6 @@ class MornyeSources extends ChangeNotifier {
         reasons.contains('provider-unavailable') ||
         reasons.contains('provider-account-unavailable')) {
       return '$provider’s audio service is temporarily unavailable. Try again later or choose another source.';
-    }
-    if (reasons.contains('access-rejected') ||
-        reasons.contains('request-auth-invalid') ||
-        reasons.contains('session-invalid') ||
-        reasons.contains('ticket-rejected')) {
-      return '$provider rejected access to this request. Try again or choose another source.';
     }
     if (reasons.contains('recording-unavailable')) {
       return '$provider could not provide this recording. Choose another source.';
@@ -427,7 +660,7 @@ class MornyeSources extends ChangeNotifier {
     return '$provider could not complete this request. Try again or choose another source.';
   }
 
-  Future<void> _checkVerification(String? id) async {
+  Future<void> _checkVerification(String? id, String detail) async {
     if (id == null) return;
     final dynamic pending;
     try {
@@ -446,7 +679,7 @@ class MornyeSources extends ChangeNotifier {
         privateError: 'verification_required',
       );
       verification.value = id;
-      throw ProviderVerificationRequired(id, name: name(id));
+      throw ProviderVerificationRequired(id, name: name(id), detail: detail);
     }
   }
 
@@ -633,7 +866,9 @@ class MornyeSources extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _pump?.cancel();
+    _updateTimer?.cancel();
     issue.dispose();
     verification.dispose();
     super.dispose();

@@ -127,7 +127,9 @@ function hyperstreamYouTubeSearch(search, query, options) {
     add(general[i]);
     add(videos[i]);
   }
-  return results;
+  return typeof trackVersions !== 'undefined'
+    ? trackVersions.order(results, query)
+    : results;
 }
 
 function hyperstreamYouTubeCollection(id, playlist) {
@@ -173,8 +175,62 @@ function hyperstreamYouTubeCollection(id, playlist) {
     artists:album.artists || '', cover_url:result.cover_url || album.cover_url || null,
     total_tracks:result.tracks.length, tracks:result.tracks, type:playlist ? 'playlist' : 'album'};
 }
+function hyperstreamAmazonDownload(download, id, output) {
+  var signedMedia = callZarzMedia, customMedia = callCustomMedia;
+  function requireClearMedia(media) {
+    if (media && !media.needsVerification && media.decryptionKey !== '') {
+      var unavailable = new Error('track_unavailable: Amazon Music did not supply unprotected audio');
+      unavailable.code = 'TRACK_UNAVAILABLE';
+      unavailable.retryable = false;
+      throw unavailable;
+    }
+    return media;
+  }
+  // Let the package own signed requests, quality, retry, and endpoint
+  // permissions. Reject protected media before its transfer begins.
+  callZarzMedia = function(asin, codec, operation) {
+    return requireClearMedia(signedMedia(asin, codec, operation));
+  };
+  callCustomMedia = function(asin, codec) {
+    return requireClearMedia(customMedia(asin, codec));
+  };
+  try {
+    return download(id, 'best', output, function() {}, {});
+  } finally {
+    callZarzMedia = signedMedia;
+    callCustomMedia = customMedia;
+  }
+}
+
+function hyperstreamDeezerDownload(download, id, output) {
+  var resolve = resolveDownloadDescriptor;
+  resolveDownloadDescriptor = function(trackId) {
+    var descriptor = resolve(trackId);
+    if (descriptor && descriptor.success === true &&
+        (parseBoolean(descriptor.direct_downloadable, null) !== true ||
+         descriptorRequiresClientDecryption(descriptor) ||
+         parseBoolean(descriptor.deezer_encrypted, false))) {
+      throw new Error('track_unavailable: Deezer did not supply unprotected audio');
+    }
+    return descriptor;
+  };
+  try {
+    return download(id, 'flac', output, function() {}, {});
+  } finally {
+    resolveDownloadDescriptor = resolve;
+  }
+}
+
 var hyperstreamRegister = registerExtension;
 registerExtension = function(extension) {
+  // The bundled Bandcamp extension supplies its own playback adapter.
+  if (typeof bandcampEndpoint !== 'undefined') {
+    hyperstreamRegister(extension);
+    return;
+  }
+  var amazon = typeof callZarzMedia === 'function' && typeof callCustomMedia === 'function';
+  var deezer = typeof resolveDownloadDescriptor === 'function' &&
+    typeof descriptorRequiresClientDecryption === 'function';
   var soundcloud = typeof isFullPlayableTrack === 'function' &&
     typeof rankTranscodings === 'function' && typeof fetchTrackData === 'function';
   if (soundcloud) {
@@ -211,10 +267,15 @@ registerExtension = function(extension) {
   extension.hyperstreamDownload = function(id, quality, output) {
     if (soundcloud && !isFullPlayableTrack(fetchTrackData(id)))
       return hyperstreamSoundCloudUnavailable();
+    if (amazon) return hyperstreamAmazonDownload(extension.download, id, output);
+    if (deezer) return hyperstreamDeezerDownload(extension.download, id, output);
     return extension.download(id, quality, output, function() {}, {});
   };
   extension.hyperstreamResolve = function(id, quality) {
     if (soundcloud) return hyperstreamSoundCloudResolve(id);
+    // The signed resolver's original downloader handles files, permissions,
+    // and cancellation in private staging.
+    if (amazon || deezer) return {prepare:true};
     if (typeof requestInnerTubeAudioDownload === 'function') {
       // Keep the chosen upload. M4A can stream through both native players;
       // Opus and failed direct URLs use the package's downloader/preparation.
@@ -223,7 +284,10 @@ registerExtension = function(extension) {
         var candidates = [youtube].concat(youtube.alternatives || []);
         for (var i = 0; i < candidates.length; i++) {
           var audio = candidates[i];
-          if (audio.extension === '.m4a' && audio.url && waitUntilAvailable(audio)) {
+          // The upstream resolver also labels video containers .m4a. Only
+          // its staged downloader extracts audio from those containers.
+          if (audio.extension === '.m4a' && /^audio\//i.test(audio.mimeType || '') &&
+              audio.url && waitUntilAvailable(audio)) {
             var resolved = {
               url:audio.url, format:'m4a', prepareOnFailure:true,
               headers:{'User-Agent':audio.ua || getRandomUserAgent(),

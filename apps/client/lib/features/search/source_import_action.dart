@@ -95,6 +95,9 @@ class _SourceDownloadButtonState extends State<SourceDownloadButton> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: Listenable.merge([imports, imports.remote]),
     builder: (context, _) {
+      if (widget.tracks.any((track) => track.source?.allowsDownload == false)) {
+        return const SizedBox.shrink();
+      }
       final statuses = widget.tracks.map(imports.statusFor).toList();
       final allSaved =
           statuses.isNotEmpty &&

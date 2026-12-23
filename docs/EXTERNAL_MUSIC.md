@@ -2,13 +2,28 @@
 
 ## Use
 
-1. Open Home > Music sources. Install Spotify Web for catalog search and either
-   Tidal, Qobuz, YouTube Music or SoundCloud for audio, or use those sources directly for both. Packages are
-   downloaded from pinned Mornye registry locations and checksum-verified.
-2. Choose your preferred audio source for Spotify. Playback tries it first.
-   If it cannot supply a recording, playback can check the other enabled audio
-   sources for that song. Each song starts with your preferred source, and
-   imports continue to use that source. When search, playback or an import needs
+1. Open **Home > Music sources**. Install Spotify Web for catalog search and
+   enable at least one audio source. Amazon Music, Deezer, Tidal, Qobuz,
+   YouTube Music and SoundCloud can also be searched directly. Each package
+   comes from a pinned location and must pass a checksum check.
+2. HyperStream chooses among enabled audio sources automatically. The saved
+   Spotify source is a preference. A rate limit (HTTP 429) pauses attempts
+   on that service for 90 seconds. Playback looks for the same recording
+   elsewhere, favoring sources on independent infrastructure. Temporary
+   connection or server failures get a shorter cooldown. A missing song
+   does not count against the service for the next song.
+   If a Spotify audio source returns HTTP 401 or 403 before playback starts,
+   another enabled source can independently match the song.
+   A verification prompt, an explicit rights restriction, or a provider request
+   to stop fallback ends that search. If identifier checks find no playable match,
+   HyperStream can search eligible sources by title and artist. A single close
+   match with a corroborating duration can play automatically. If Spotify only
+   supplies a title, an exact title search can offer recordings for you to choose.
+   When the recording is uncertain, tap **Choose recording** and select the edition or upload you
+   want. HyperStream remembers that selection on this device for future plays
+   of the same Spotify track. If a queued song fails, use Previous or Next to
+   move through the queue in its current playback order. Imports use the preferred audio source.
+   When search, playback or an import needs
    verification, its browser opens directly over the current screen. All-source
    searches instead show a Verify action for each affected source, so successful
    results remain usable without opening several verification flows. Complete
@@ -33,7 +48,8 @@
    is independent of the audio provider chosen for Spotify. Online requests only run for a nonempty query while
    Online is enabled. Discovery remains visible when the query is empty.
    All/Albums/Songs filters apply across the displayed library and online
-   sections; artists currently come from the library. Combined All results show
+   sections. Artist results can come from the library or an enabled Bandcamp
+   collection. Combined All results show
    a library preview with Show all library matches for expansion and pagination.
    Search songs/albums/playlists or paste a public music link.
    Pasted links: see "Paste a music link" below.
@@ -73,13 +89,34 @@ request deadline. Pasted collections retain the source's order when opened.
 
 Each result has a small source badge on its artwork, with the source name in its
 tooltip/accessibility label. Spotify, SoundCloud, YouTube and Tidal use bundled
-brand glyphs; Qobuz and Monochrome use letter marks. The badge identifies the
-catalog result. For Spotify, Now Playing identifies the source supplying audio.
-Playback and Send to folder retain the selected result's source identity.
-Duplicates within one provider are removed; copies across providers, remixes and
-different uploads remain separate so you can choose the version you want.
+brand glyphs. Amazon Music, Deezer, Qobuz, Bandcamp and Monochrome use letter
+marks. The badge identifies the catalog result. Now Playing identifies the
+source that supplies audio. Sending a song to a folder still uses its original
+catalog selection and import settings.
+
+All sources search groups playable copies when each provider has a single
+candidate with the same valid recording code (ISRC), title and artist, and
+all durations agree within two seconds. Conflicting versions or missing
+identifiers stay separate. Opening a single source, a link, an album or a
+playlist keeps that selection and its order.
 
 ### Playback details and quality
+
+In **Home > Music sources > Preferred streaming quality**, choose **Auto**
+(the default), **256 kbps or better**, **320 kbps or better** or **Lossless**.
+The setting applies to playback and leaves import conversion settings alone.
+With an explicit target, Spotify entries, SoundCloud tracks and grouped
+results can check up to three eligible sources before playback. This can take
+a few extra seconds. The check needs a confirmed recording code and matching
+catalog details. It uses the first confirmed stream that meets the target.
+For example, a SoundCloud upload at 160 kbps can play from a matching FLAC
+source. When no higher-quality copy can be confirmed, the original remains
+eligible. An unknown bitrate alone cannot satisfy a bitrate target.
+HyperStream does not re-encode a low-bitrate stream to make it meet the target.
+
+The selected recording stays fixed once playback starts, including during
+seeks and camera soundtrack capture. A saved manual recording choice takes
+priority. Provider verification and stream-only restrictions still apply.
 
 Now Playing shows the audio provider's colored icon and name; Spotify catalog
 matches show the provider actually supplying audio. Your server songs show a
@@ -100,6 +137,11 @@ text. Nothing is automatically uploaded. Release builds include the app version.
 An unclassified error needs further investigation; this report does not claim an
 upstream service has been fixed or bypass verification.
 
+For failed availability checks, `availability_failure_origin` distinguishes
+a signed session check (`sessionPreflight`), a provider's returned response
+(`providerResponse`) and a thrown host error (`hostCall`). A host error alone
+does not identify the remote service that rejected a request.
+
 Reports also include operation numbers and known method names, plus temporary
 recording numbers assigned in memory. A `match` event links Spotify's catalog
 recording to `matched_recording` on its audio provider. Compare these numbers to
@@ -115,6 +157,55 @@ available. Network interruptions can still recover automatically. Errors are
 scoped to their recording, so a different queued song's preload cannot overwrite
 the current error. Selecting Spotify can match a different edition on the chosen
 audio provider; success there does not guarantee that every direct result works.
+
+### Amazon Music and Deezer
+
+Install either source in **Home > Music sources** and complete verification
+if requested. Search all sources or hold **Online** to search one catalog.
+These extensions prepare audio privately before playback. Startup time depends
+on the recording size and connection. Only permitted, unprotected full audio
+can play through this integration. A catalog hit alone does not confirm
+playability. The default gateway is shared with Tidal and Qobuz.
+
+### Bandcamp
+
+The Bandcamp extension plays music from your fan collection in HyperStream's
+native queue. Install a build that includes Bandcamp, then open **Home > Music
+sources > Bandcamp > Install**. The package ships with the app and is disabled
+until you install it. Use the switch on its card to turn it off or back on.
+
+1. Open Bandcamp's Fan Settings in your browser. In the **Subsonic** section,
+   generate credentials for a music player. [Bandcamp Fan Settings](https://bandcamp.com/settings)
+2. Open **Configure** on HyperStream's Bandcamp card, enter the generated
+   credentials, and save. HyperStream stores these separately from the
+   credentials for your Navidrome server.
+3. In Search, turn on **Online**, hold it and choose **Bandcamp**, then search
+   for an artist, album or song in your collection. Select a track to play it.
+
+Bandcamp's Subsonic service is in beta. The collection available for native
+streaming belongs to the fan account used during setup. An artist's public
+catalog can contain additional releases. [Bandcamp's Subsonic announcement](https://blog.bandcamp.com/2026/07/16/discover-improvements-and-subsonic-implementation/)
+
+For example, paste the public link to **Draining Love Story** in Search, then
+choose **Open on Bandcamp**. The official page opens in a browser, where
+Bandcamp handles listening limits and purchases. To add an owned track from
+this album to HyperStream's native queue, find it through the collection
+search instead. **Search public Bandcamp catalog** opens Bandcamp's public
+search for the same words. The extension supports streaming. Purchases and downloads
+are available through Bandcamp. [Sewerslvt's album](https://sewerslvt.bandcamp.com/album/draining-love-story)
+
+An enabled Bandcamp collection can also supply audio for a Spotify selection.
+HyperStream checks for a unique matching recording identifier (ISRC) in the
+collection. Its usual title, artist and duration matching can also apply when
+the identifier lookup misses. A Spotify playlist can include tracks that the
+fan account does not own.
+
+The development checks installed the bundled package through Music sources,
+exercised the source selector and public-link actions, and queued a track
+using Sewerslvt fixture metadata. The local HTTP proxy returned the requested
+range of generated audio with HTTP 206. Live authenticated playback from an
+owned Bandcamp release and physical
+iPhone playback still need verification.
 
 ### SoundCloud
 
@@ -188,17 +279,37 @@ retain prepared audio. A pending verification for one service does not block
 unrelated sources. Recovery remains bounded and cannot make an unavailable
 recording or rejected provider session playable.
 
-The supported packages are Spotify Web 1.10.6, Tidal Web 1.2.14,
-Qobuz Web 1.2.27, YouTube Music 2.4.7 and SoundCloud 1.0.15. This is a reviewed subset of the Mornye JavaScript ecosystem;
-arbitrary extension installation and automatic package updates are not exposed.
+### Plugin updates
+
+The [reviewed catalog](../apps/client/packages/external_host/assets/catalog.json)
+includes Spotify Web 1.10.9, Tidal Web 1.2.23, Qobuz Web 1.2.31, YouTube Music
+2.4.10, SoundCloud 1.0.16, Amazon Music 2.3.24 and Deezer 1.3.13. Bandcamp
+1.0.0 ships as a local asset.
+
+HyperStream checks installed providers at startup and every 12 hours while
+running. Use **Home > Music sources > Check for updates** for a manual check.
+Each provider keeps its enabled state, settings and preferences. Installing
+a new source remains an explicit choice.
+
+HyperStream checks the official registry and verifies the package checksum,
+identity and compatibility before activation. Automatic upstream updates
+stay within the reviewed major and minor version. Amazon and Deezer rely
+on specific provider functions to reject protected media. They update to
+the reviewed catalog versions and require compatibility review before a newer
+package can be activated. A rejected download leaves the installed package
+in place. If an activated package fails its integrity or runtime checks on
+load, the host tries the previous working version and avoids reinstalling the
+failed version. A temporary outage or an unavailable recording is handled
+through playback fallback.
+
 The native host is pinned to Mornye 5.3.1's runtime and retains its feature gates,
 network permissions, encrypted extension storage, signed sessions, cancellation
 and temporary file grants. Hyperstream's app version remains independent.
 
 The Dart adapter runs native calls in worker isolates. Its FFmpegKit command
-pump supports extension media preparation. Spotify recordings are matched by the
-chosen audio extension using ISRC, title, artist and duration. Failure to find a
-match stops that request; this version does not silently switch audio providers.
+pump supports extension media preparation. Spotify playback tries a saved recording
+choice first. Otherwise, it checks identifiers across enabled audio sources before
+searching by title and artist. Both passes share the playback time limit.
 The host preflights signed sessions before matching, streaming or downloading.
 Verification failures retain the audio provider's identity even when the queue
 fails before its first song loads. Successful verification resumes that song;
@@ -242,12 +353,14 @@ alone publishes the validated MP3 to SMB.
 Build details, source revisions, licensing and replacement instructions:
 [native host](../apps/client/packages/external_host/UPSTREAM.md).
 
-Live checks returned Spotify, Tidal and YouTube metadata, resolved a direct
+Earlier live checks returned Spotify, Tidal and YouTube metadata, resolved a direct
 YouTube M4A URL, and reached Qobuz's verification requirement.
 End-to-end gateway verification, provider audio, actual iPhone
 playback and remote delivery still need user acceptance. Service availability is
-controlled by the provider and gateway. Durable import recovery, automatic
-fallback, additional extensions and library-index confirmation remain future work.
+controlled by the provider and gateway. Automatic source selection applies
+to playback. Imports still use the preferred source. Durable import recovery
+and library-index confirmation remain future work. See the
+[device checklist](PLAYBACK_AND_CAMERA_CHECKS.md) for the remaining checks.
 
 ## Existing shared import pipeline
 
@@ -370,6 +483,9 @@ render `MusicLinkResult`; parsing lives in `services/music_link.dart`.
 | Service | Recognized links | Notes |
 | --- | --- | --- |
 | Spotify | `open.spotify.com` / `play.spotify.com` `track`, `album`, `playlist` (with `intl-xx`, `embed`, `?si=`); `spotify:track:…` URIs; `spotify.link`, `spotify.app.link` short links | Needs an audio source for playback. Short links depend on Spotify answering with an HTTP redirect (not verified live). Artists, shows and episodes are unsupported. |
+| Bandcamp | Artist pages on `{artist}.bandcamp.com`, including `/music`, `/track/{slug}` and `/album/{slug}` | **Open on Bandcamp** opens the official page in a browser. Use collection search for native playback. |
+| Amazon Music | Regional Music storefront links for tracks, albums and playlists, including an album link with `trackAsin` | Keeps the selected song and region. |
+| Deezer | `www.deezer.com` track, album and playlist URLs with optional locale, plus `link.deezer.com` and `deezer.page.link` | Short links require a redirect to a supported Deezer link. |
 | Qobuz | `open.qobuz.com` / `play.qobuz.com` `track`, `album`, `playlist`; `www.qobuz.com/{locale}/album/{slug}/{id}` and `/playlists/{slug}/{id}` | May require verification. |
 | Tidal | `tidal.com`, `listen.tidal.com`, `desktop.tidal.com` `[/browse]/track|album|playlist/{id}[/u]`; `embed.tidal.com/tracks/{id}` | Videos, mixes and artists are unsupported. May require verification. |
 | SoundCloud | `soundcloud.com`, `www.`, `m.` `/{user}/{track}` and `/{user}/sets/{name}`; `on.soundcloud.com/{code}` short links | Tracking and private-link tokens are dropped; private uploads, profiles and likes are unsupported. Short links must redirect to a public link. |

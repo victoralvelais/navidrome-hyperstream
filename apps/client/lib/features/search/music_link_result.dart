@@ -12,7 +12,9 @@ import '../../services/navidrome_client.dart';
 import '../../services/playback_service.dart';
 import '../../widgets/music_source_icon.dart';
 import '../library/cover_art.dart';
+import '../player/recording_choice_sheet.dart';
 import '../settings/music_source_settings.dart';
+import 'bandcamp_link_action.dart';
 import 'source_import_action.dart';
 
 /// Opens one pasted music link through its owning source. Loading, editing or
@@ -61,8 +63,10 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
   Future<void>? _nativeLoad;
   int? _startingIndex;
   String? _playError;
+  Future<void> Function()? _chooseRecording;
   bool _showPlaySettings = false;
   bool _needsSource = false;
+  bool _bandcampPublicPage = false;
   String? _error;
   Track? _track;
   SourceAlbum? _collection;
@@ -103,8 +107,11 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
 
   void _sourcesChanged() {
     final link = _link;
-    if (link == null || !_needsSource || _busy) return;
-    if (sources.onlineSources.any((e) => e.id == sources.linkSource(link))) {
+    if (link == null || _busy) return;
+    final enabled = sources.onlineSources.any(
+      (e) => e.id == sources.linkSource(link),
+    );
+    if ((_needsSource && enabled) || (_bandcampPublicPage && !enabled)) {
       unawaited(_load());
     }
   }
@@ -128,6 +135,7 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
     _playAbort = null;
     _startingIndex = null;
     _playError = null;
+    _chooseRecording = null;
   }
 
   @override
@@ -150,6 +158,7 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
     setState(() {
       _busy = true;
       _needsSource = false;
+      _bandcampPublicPage = false;
       _error = null;
       _track = null;
       _collection = null;
@@ -165,6 +174,10 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
           _needsSource = true;
           _error = 'Enable $_providerName in Music sources to open this link.';
         });
+        return;
+      }
+      if (link.providerId == 'bandcamp') {
+        setState(() => _bandcampPublicPage = true);
         return;
       }
       final source = provider = sources.providerById(sourceId);
@@ -304,7 +317,27 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
           '$_providerName took too long to start this song. Try again.',
         _ => 'Playback couldn’t start. Try again.',
       };
-      _showPlaySettings = _link?.providerId == 'spotify-web';
+      _showPlaySettings =
+          _link?.providerId == 'spotify-web' &&
+          failure is! SpotifyMatchChoiceRequired;
+      if (failure is SpotifyMatchChoiceRequired) {
+        _chooseRecording = () async {
+          final chosen = await chooseSpotifyRecording(context, failure);
+          if (chosen == null || !mounted || request != _playRequest) return;
+          try {
+            await sources.extensions!.rememberSpotifyMatch(
+              failure.track.trackId,
+              chosen,
+            );
+          } on SourceException catch (error) {
+            if (mounted && request == _playRequest) {
+              setState(() => _playError = error.message);
+            }
+            return;
+          }
+          if (mounted && request == _playRequest) await _play(tracks, index);
+        };
+      }
       if (!abort.isCompleted) abort.complete();
     } finally {
       if (mounted && request == _playRequest) {
@@ -511,6 +544,19 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
       ),
     ],
     if (_track != null || _collection != null) _identity(context),
+    if (_bandcampPublicPage)
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: FilledButton.icon(
+            key: const ValueKey('bandcamp-public-link'),
+            onPressed: () => openBandcampPage(context, _link!.uri),
+            icon: const AppIcon(Icons.open_in_new_rounded),
+            label: const Text('Open on Bandcamp'),
+          ),
+        ),
+      ),
     if (_playError case final message?)
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 24),
@@ -518,6 +564,11 @@ class _MusicLinkResultState extends State<MusicLinkResult> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Semantics(liveRegion: true, child: Text(message)),
+            if (_chooseRecording != null)
+              TextButton(
+                onPressed: _chooseRecording,
+                child: const Text('Choose recording'),
+              ),
             if (_showPlaySettings)
               TextButton(
                 onPressed: _settings,

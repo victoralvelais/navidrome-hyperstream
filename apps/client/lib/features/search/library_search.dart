@@ -618,6 +618,9 @@ class _LibrarySearchState extends State<LibrarySearch> {
                       showAlbums:
                           _filter == _SearchPage.all ||
                           _filter == _SearchPage.albums,
+                      showArtists:
+                          _filter == _SearchPage.all ||
+                          _filter == _SearchPage.artists,
                     ),
                 ],
                 const SliverToBoxAdapter(child: DockSpacer()),
