@@ -279,21 +279,31 @@ class ReleaseToolsTests(unittest.TestCase):
         api.request.assert_called_once_with('/git/ref/heads/main')
 
     def test_build_dispatch_pins_commit_and_rejects_mismatched_run(self):
-        api = Mock(base='https://api.github.com/repos/owner/repo')
-        launched_run = {**self.run, 'head_sha': 'b' * 40}
-        api.request.side_effect = [
-            {'object': {'sha': self.run['head_sha']}},
-            {'workflow_run_id': self.run['id']},
-            launched_run,
-        ]
-        with patch('tools.release.git', side_effect=self.local_git), contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaisesRegex(ReleaseError, 'SHA|commit'):
-                build(api, None, 50)
-        dispatch_path, payload = api.request.call_args_list[1].args
-        self.assertEqual(dispatch_path, '/actions/workflows/ios-sideload.yml/dispatches')
-        self.assertEqual(payload['ref'], 'main')
-        self.assertEqual(payload['inputs']['expected_sha'], self.run['head_sha'])
-        self.assertEqual(api.request.call_count, 3)
+        for flags, runner_inputs in (([], {}), (['--intel-mac'], {'intel_mac': True})):
+            with self.subTest(flags=flags):
+                api = Mock(base='https://api.github.com/repos/owner/repo')
+                launched_run = {**self.run, 'head_sha': 'b' * 40}
+                api.request.side_effect = [
+                    {'object': {'sha': self.run['head_sha']}},
+                    {'workflow_run_id': self.run['id']},
+                    launched_run,
+                ]
+                with patch('tools.release.git', side_effect=self.local_git), \
+                        patch('tools.release.github_token', return_value='test-token'), \
+                        patch('tools.release.GitHub', return_value=api), \
+                        patch('sys.argv', ['release.py', 'build', *flags]), contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(ReleaseError, 'SHA|commit'):
+                        main()
+                dispatch_path, payload = api.request.call_args_list[1].args
+                self.assertEqual(dispatch_path, '/actions/workflows/ios-sideload.yml/dispatches')
+                self.assertEqual(payload['ref'], 'main')
+                self.assertEqual(payload['inputs'], {
+                    'check_simulator': False,
+                    'request_id': payload['inputs']['request_id'],
+                    'expected_sha': self.run['head_sha'],
+                    **runner_inputs,
+                })
+                self.assertEqual(api.request.call_count, 3)
 
     def fetch(self, argument, *values, schema=2, candidates=None):
         api = Mock()

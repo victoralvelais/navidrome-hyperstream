@@ -17,6 +17,10 @@ on:
         description: Run the experimental iOS simulator startup check (slower)
         type: boolean
         default: false
+      intel_mac:
+        description: Use an Intel macOS runner for the iOS job
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -43,7 +47,7 @@ jobs:
   build:
     needs: release-source
     name: Unsigned iPhone and iPad release
-    runs-on: macos-26
+    runs-on: ${{ inputs.intel_mac && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 45
     defaults:
       run:

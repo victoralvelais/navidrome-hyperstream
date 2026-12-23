@@ -45,6 +45,12 @@ commit, versions, checksums, and bundle contents before publishing them locally.
 It does not commit or push source for you. Python 3.11+ and Git are enough on the
 downloading PC; Flutter, Xcode, and Visual Studio run on the hosted builders.
 
+The iOS job uses the Apple Silicon `macos-26` runner by default. If its runner
+pool lacks capacity, dispatch from the same clean, pushed `main` commit with
+`python tools/release.py build --intel-mac`. In the manual workflow form, select
+`intel_mac`. The Intel runner uses the same pinned Xcode and builds the same
+ARM64 device IPA.
+
 Windows uses `windows-2022` with Visual Studio 2022. The current audio plugin's
 C++17 coroutine implementation fails with the newer Visual Studio 2026 toolchain
 on `windows-2025`; update and validate that native dependency before changing the

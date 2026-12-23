@@ -261,7 +261,7 @@ def wait_for_run(api, run_id, timeout):
     raise ReleaseError(f'Timed out waiting. Resume with: python tools/release.py fetch --run-id {run_id}')
 
 
-def build(api, ref, timeout):
+def build(api, ref, timeout, *, intel_mac=False):
     if ref not in (None, RELEASE_BRANCH) or git('branch', '--show-current') != RELEASE_BRANCH:
         raise ReleaseError(f'Official releases must be built from the {RELEASE_BRANCH} branch.')
     if git('status', '--porcelain'):
@@ -271,9 +271,11 @@ def build(api, ref, timeout):
     if remote['object']['sha'] != commit:
         raise ReleaseError('The selected GitHub ref does not match local HEAD. Push your commit first.')
     request_id = uuid.uuid4().hex[:12]
+    inputs = {'check_simulator': False, 'request_id': request_id, 'expected_sha': commit}
+    if intel_mac:
+        inputs['intel_mac'] = True
     details = api.request(f'/actions/workflows/{WORKFLOW}/dispatches', {
-        'ref': RELEASE_BRANCH, 'return_run_details': True,
-        'inputs': {'check_simulator': False, 'request_id': request_id, 'expected_sha': commit},
+        'ref': RELEASE_BRANCH, 'return_run_details': True, 'inputs': inputs,
     })
     run_id = details.get('workflow_run_id')
     # Older API responses can still be empty. Correlate by our unique run title,
@@ -301,6 +303,7 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     build_parser = sub.add_parser('build', help='Build both platforms in Actions, wait, and download.')
     build_parser.add_argument('--ref', choices=[RELEASE_BRANCH], help='Official release branch.')
+    build_parser.add_argument('--intel-mac', action='store_true', help='Use an Intel macOS runner for the iOS job.')
     build_parser.add_argument('--timeout', type=int, default=50, help='Maximum wait in minutes.')
     fetch_parser = sub.add_parser('fetch', help='Download an existing successful release without rebuilding.')
     selection = fetch_parser.add_mutually_exclusive_group(required=True)
@@ -310,7 +313,7 @@ def main():
     repository = repository_from_remote(git('remote', 'get-url', 'origin'))
     api = GitHub(repository, github_token(repository))
     if args.command == 'build':
-        run = build(api, args.ref, args.timeout)
+        run = build(api, args.ref, args.timeout, intel_mac=args.intel_mac)
     elif args.run_id is not None:
         run = wait_for_run(api, args.run_id, 50)
     else:
