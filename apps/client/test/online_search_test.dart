@@ -265,7 +265,9 @@ void main() {
       await search.retry(search.issues.single);
       expect(search.tracks, hasLength(1));
       expect(
-        search.choices[search.tracks.single.id]!.map((track) => track.source!.sourceId),
+        search.choices[search.tracks.single.id]!.map(
+          (track) => track.source!.sourceId,
+        ),
         unorderedEquals([good.id, bad.id]),
       );
       expect(search.issues, isEmpty);

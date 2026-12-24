@@ -693,7 +693,10 @@ class MornyeAcquisition {
           stage: PlaybackStage.match,
           outcome: PlaybackOutcome.failed,
           sourceId: 'mornye:$audio',
-          recording: sources.diagnostics.recording(track.sourceId, track.trackId),
+          recording: sources.diagnostics.recording(
+            track.sourceId,
+            track.trackId,
+          ),
           facts: facts,
         );
         throw SourceException(
@@ -1283,7 +1286,8 @@ class MornyePlaybackSession {
             }
             if (error.skipFallback ||
                 error is ProviderVerificationRequired ||
-                error.failureOrigin == AvailabilityFailureOrigin.sessionPreflight) {
+                error.failureOrigin ==
+                    AvailabilityFailureOrigin.sessionPreflight) {
               rethrow;
             }
             // A local scouting timeout leaves the full attempt available.
@@ -1318,7 +1322,8 @@ class MornyePlaybackSession {
           !_tried.contains(_catalog) &&
           (known.isEmpty || _isEligible(_catalog));
       final remaining = providers.where(
-        (id) => !_tried.contains(id) &&
+        (id) =>
+            !_tried.contains(id) &&
             (!_groupedTidalRecovery || known.containsKey(id)),
       );
       final id = preferOriginal
@@ -1472,7 +1477,8 @@ class MornyePlaybackSession {
       (id == _catalog ||
           (_directIsrc == null && _knownRecordings.containsKey(id))) &&
       _audioProviders().any(
-        (candidate) => candidate != id &&
+        (candidate) =>
+            candidate != id &&
             _knownRecordings.containsKey(candidate) &&
             !_tried.contains(candidate) &&
             _isEligible(candidate),

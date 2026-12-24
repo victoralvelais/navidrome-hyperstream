@@ -427,32 +427,39 @@ void main() {
   }
 
   for (final origin in AvailabilityFailureOrigin.values) {
-    test('resolver failures preserve $origin without private details', () async {
-      const detail = 'synthetic-private-value';
-      switch (origin) {
-        case AvailabilityFailureOrigin.providerResponse:
-          structuredFailure = {'success': false, 'error': detail};
-        case AvailabilityFailureOrigin.sessionPreflight:
-          providerFailure = 'signed-session-preflight: $detail';
-        case AvailabilityFailureOrigin.hostCall:
-          providerFailure = detail;
-      }
-      await expectLater(
-        sources.execute({
-          'op': 'call',
-          'id': 'qobuz-web',
-          'method': 'hyperstreamResolve',
-        }),
-        throwsA(
-          isA<SourceException>().having((e) => e.failureOrigin, 'origin', origin),
-        ),
-      );
-      final report = diagnostics.report();
-      expect(report, isNot(contains(detail)));
-      final failed = (jsonDecode(report)['events'] as List).last as Map;
-      expect(failed['failure_origin'], origin.name);
-      expect(failed.containsKey('availability_failure_origin'), isFalse);
-    });
+    test(
+      'resolver failures preserve $origin without private details',
+      () async {
+        const detail = 'synthetic-private-value';
+        switch (origin) {
+          case AvailabilityFailureOrigin.providerResponse:
+            structuredFailure = {'success': false, 'error': detail};
+          case AvailabilityFailureOrigin.sessionPreflight:
+            providerFailure = 'signed-session-preflight: $detail';
+          case AvailabilityFailureOrigin.hostCall:
+            providerFailure = detail;
+        }
+        await expectLater(
+          sources.execute({
+            'op': 'call',
+            'id': 'qobuz-web',
+            'method': 'hyperstreamResolve',
+          }),
+          throwsA(
+            isA<SourceException>().having(
+              (e) => e.failureOrigin,
+              'origin',
+              origin,
+            ),
+          ),
+        );
+        final report = diagnostics.report();
+        expect(report, isNot(contains(detail)));
+        final failed = (jsonDecode(report)['events'] as List).last as Map;
+        expect(failed['failure_origin'], origin.name);
+        expect(failed.containsKey('availability_failure_origin'), isFalse);
+      },
+    );
   }
 
   test('exhausted Qobuz audio providers stop automatic retries', () async {

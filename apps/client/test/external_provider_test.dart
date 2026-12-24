@@ -1292,85 +1292,88 @@ void main() {
     ('soundcloud', false, false, false, 'Provider call failed'),
     ('tidal-web', true, false, false, 'HTTP 403 request_auth_invalid'),
   ]) {
-    test('Tidal statusless recovery respects grouped identity ($primary grouped=$grouped scout=$scout $failure)', () async {
-      if (scout) await sources.choose(quality: StreamingQuality.lossless);
-      const metadata = (title: 'Song', artist: 'Artist', durationMs: 120000);
-      const code = 'USABC2412345';
-      final track = SourceReference(
-        sourceId: 'mornye:$primary',
-        trackId: '$primary-recording',
-        isrc: code,
-        catalogMetadata: metadata,
-        alternates: [
-          if (primary != 'tidal-web')
-            const SourceReference(
-              sourceId: 'mornye:tidal-web',
-              trackId: 'tidal-web-recording',
-              isrc: code,
-              catalogMetadata: metadata,
-            ),
-          if (grouped)
-            const SourceReference(
-              sourceId: 'mornye:ytmusic-spotiflac',
-              trackId: 'grouped-alternate',
-              isrc: code,
-              catalogMetadata: metadata,
-            ),
-        ],
-      );
-      final calls = <(String, String)>[];
-      operation = (request) async {
-        if (request['op'] == 'pending') return null;
-        final id = request['id'] as String;
-        final method = request['method'] as String;
-        calls.add((id, method));
-        switch ((id, method)) {
-          case ('soundcloud', 'hyperstreamResolve'):
-            return scout
-                ? {'url': 'https://media.example.test/original'}
-                : {'success': false, 'error_message': 'HTTP 404'};
-          case ('tidal-web', 'getTrack'):
-            return {..._searchRecording, 'isrc': code};
-          case ('tidal-web', 'hyperstreamResolve'):
-            return {'success': false, 'error_message': failure};
-          case ('ytmusic-spotiflac', 'getTrack'):
-            expect(request['args'], ['grouped-alternate']);
-            return {
-              ..._searchRecording,
-              'id': 'grouped-alternate',
-              'isrc': code,
-            };
-          case ('ytmusic-spotiflac', 'hyperstreamResolve'):
-            expect(request['args'].first, 'grouped-alternate');
-            return {'url': 'https://media.example.test/audio'};
-        }
-        fail('Unexpected provider call: $id $method');
-      };
-      final result = MornyeAcquisition(sources)
-          .resolve(track, Completer<void>().future);
-      if (recover) {
-        expect(
-          await result,
-          containsPair(
-            'sourceId',
-            scout ? 'mornye:soundcloud' : 'mornye:ytmusic-spotiflac',
-          ),
+    test(
+      'Tidal statusless recovery respects grouped identity ($primary grouped=$grouped scout=$scout $failure)',
+      () async {
+        if (scout) await sources.choose(quality: StreamingQuality.lossless);
+        const metadata = (title: 'Song', artist: 'Artist', durationMs: 120000);
+        const code = 'USABC2412345';
+        final track = SourceReference(
+          sourceId: 'mornye:$primary',
+          trackId: '$primary-recording',
+          isrc: code,
+          catalogMetadata: metadata,
+          alternates: [
+            if (primary != 'tidal-web')
+              const SourceReference(
+                sourceId: 'mornye:tidal-web',
+                trackId: 'tidal-web-recording',
+                isrc: code,
+                catalogMetadata: metadata,
+              ),
+            if (grouped)
+              const SourceReference(
+                sourceId: 'mornye:ytmusic-spotiflac',
+                trackId: 'grouped-alternate',
+                isrc: code,
+                catalogMetadata: metadata,
+              ),
+          ],
         );
-      } else {
-        await expectLater(result, throwsA(isA<SourceException>()));
-      }
-      expect(calls, [
-        if (primary == 'soundcloud' && !scout)
-          ('soundcloud', 'hyperstreamResolve'),
-        if (scout) ('tidal-web', 'getTrack'),
-        ('tidal-web', 'hyperstreamResolve'),
-        if (scout) ('soundcloud', 'hyperstreamResolve'),
-        if (recover && !scout) ...[
-          ('ytmusic-spotiflac', 'getTrack'),
-          ('ytmusic-spotiflac', 'hyperstreamResolve'),
-        ],
-      ]);
-    });
+        final calls = <(String, String)>[];
+        operation = (request) async {
+          if (request['op'] == 'pending') return null;
+          final id = request['id'] as String;
+          final method = request['method'] as String;
+          calls.add((id, method));
+          switch ((id, method)) {
+            case ('soundcloud', 'hyperstreamResolve'):
+              return scout
+                  ? {'url': 'https://media.example.test/original'}
+                  : {'success': false, 'error_message': 'HTTP 404'};
+            case ('tidal-web', 'getTrack'):
+              return {..._searchRecording, 'isrc': code};
+            case ('tidal-web', 'hyperstreamResolve'):
+              return {'success': false, 'error_message': failure};
+            case ('ytmusic-spotiflac', 'getTrack'):
+              expect(request['args'], ['grouped-alternate']);
+              return {
+                ..._searchRecording,
+                'id': 'grouped-alternate',
+                'isrc': code,
+              };
+            case ('ytmusic-spotiflac', 'hyperstreamResolve'):
+              expect(request['args'].first, 'grouped-alternate');
+              return {'url': 'https://media.example.test/audio'};
+          }
+          fail('Unexpected provider call: $id $method');
+        };
+        final result = MornyeAcquisition(sources)
+            .resolve(track, Completer<void>().future);
+        if (recover) {
+          expect(
+            await result,
+            containsPair(
+              'sourceId',
+              scout ? 'mornye:soundcloud' : 'mornye:ytmusic-spotiflac',
+            ),
+          );
+        } else {
+          await expectLater(result, throwsA(isA<SourceException>()));
+        }
+        expect(calls, [
+          if (primary == 'soundcloud' && !scout)
+            ('soundcloud', 'hyperstreamResolve'),
+          if (scout) ('tidal-web', 'getTrack'),
+          ('tidal-web', 'hyperstreamResolve'),
+          if (scout) ('soundcloud', 'hyperstreamResolve'),
+          if (recover && !scout) ...[
+            ('ytmusic-spotiflac', 'getTrack'),
+            ('ytmusic-spotiflac', 'hyperstreamResolve'),
+          ],
+        ]);
+      },
+    );
   }
 
   test('A local quality timeout preserves a normal primary attempt', () async {
@@ -1391,7 +1394,9 @@ void main() {
       ],
     );
     sources.extensions = sources.extensions
-        .where((extension) => ['qobuz-web', 'soundcloud'].contains(extension.id))
+        .where(
+          (extension) => ['qobuz-web', 'soundcloud'].contains(extension.id),
+        )
         .toList();
     final qualityProbe = Completer<Map<String, String>>();
     var primaryResolves = 0;
