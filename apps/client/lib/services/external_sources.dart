@@ -75,6 +75,7 @@ class ProviderVerificationRequired extends SourceException {
     this.providerId, {
     String? name,
     String detail = '',
+    super.failureOrigin,
   }) : super(
          '${name ?? 'This source'} needs verification to continue.',
          facts: PlaybackFailureFacts.read('verification_required $detail'),
@@ -464,9 +465,7 @@ class MornyeSources extends ChangeNotifier {
       elapsedMs: watch.elapsedMilliseconds,
       privateError: detail,
       operation: operation,
-      availabilityFailureOrigin: request['method'] == 'checkAvailability'
-          ? origin
-          : null,
+      failureOrigin: origin,
       recording: recording,
       method: request['method'] as String?,
       privateProviderFailures: failures,
@@ -509,9 +508,14 @@ class MornyeSources extends ChangeNotifier {
             detail: detail,
             origin: AvailabilityFailureOrigin.providerResponse,
           );
-          await _checkVerification(providerId, detail);
+          await _checkVerification(
+            providerId,
+            detail,
+            AvailabilityFailureOrigin.providerResponse,
+          );
           throw SourceException(
             _providerFailure(providerId, detail),
+            failureOrigin: AvailabilityFailureOrigin.providerResponse,
             retryable:
                 result['skip_fallback'] != true &&
                 facts.allowsAudioFallback &&
@@ -525,27 +529,30 @@ class MornyeSources extends ChangeNotifier {
           (result['success'] == false ||
               result['needs_verification'] == true)) {
         final detail = _failureDetail(result);
+        final origin = result['session_preflight'] == true
+            ? AvailabilityFailureOrigin.sessionPreflight
+            : AvailabilityFailureOrigin.providerResponse;
         record(
           PlaybackOutcome.failed,
           detail: detail,
           failures: result['provider_failures'],
-          origin: result['session_preflight'] == true
-              ? AvailabilityFailureOrigin.sessionPreflight
-              : AvailabilityFailureOrigin.providerResponse,
+          origin: origin,
         );
-        await _checkVerification(providerId, detail);
+        await _checkVerification(providerId, detail, origin);
         if (request['id'] == 'soundcloud' &&
             result['error_code'] == 'track_unavailable') {
           throw SourceException(
             'This SoundCloud upload does not offer a full playable stream. Try another upload.',
             retryable: false,
             facts: PlaybackFailureFacts.read(detail),
+            failureOrigin: origin,
             skipFallback: result['skip_fallback'] == true,
           );
         }
         throw _providerException(
           providerId,
           detail,
+          origin,
           skipFallback: result['skip_fallback'] == true,
         );
       }
@@ -556,15 +563,12 @@ class MornyeSources extends ChangeNotifier {
       record(PlaybackOutcome.ready);
       return result;
     } on MornyeHostException catch (failure) {
-      record(
-        PlaybackOutcome.failed,
-        detail: failure.detail,
-        origin: failure.detail.startsWith('signed-session-preflight: ')
-            ? AvailabilityFailureOrigin.sessionPreflight
-            : AvailabilityFailureOrigin.hostCall,
-      );
-      await _checkVerification(providerId, failure.detail);
-      throw _providerException(providerId, failure.detail);
+      final origin = failure.detail.startsWith('signed-session-preflight: ')
+          ? AvailabilityFailureOrigin.sessionPreflight
+          : AvailabilityFailureOrigin.hostCall;
+      record(PlaybackOutcome.failed, detail: failure.detail, origin: origin);
+      await _checkVerification(providerId, failure.detail, origin);
+      throw _providerException(providerId, failure.detail, origin);
     } finally {
       finished = true;
       _operations--;
@@ -594,12 +598,14 @@ class MornyeSources extends ChangeNotifier {
 
   SourceException _providerException(
     String? id,
-    String detail, {
+    String detail,
+    AvailabilityFailureOrigin origin, {
     bool skipFallback = false,
   }) {
     final facts = PlaybackFailureFacts.read(detail);
     return SourceException(
       _providerFailure(id, detail),
+      failureOrigin: origin,
       retryable: !skipFallback && facts.retryable,
       facts: facts,
       skipFallback: skipFallback,
@@ -660,7 +666,11 @@ class MornyeSources extends ChangeNotifier {
     return '$provider could not complete this request. Try again or choose another source.';
   }
 
-  Future<void> _checkVerification(String? id, String detail) async {
+  Future<void> _checkVerification(
+    String? id,
+    String detail,
+    AvailabilityFailureOrigin origin,
+  ) async {
     if (id == null) return;
     final dynamic pending;
     try {
@@ -679,7 +689,12 @@ class MornyeSources extends ChangeNotifier {
         privateError: 'verification_required',
       );
       verification.value = id;
-      throw ProviderVerificationRequired(id, name: name(id), detail: detail);
+      throw ProviderVerificationRequired(
+        id,
+        name: name(id),
+        detail: detail,
+        failureOrigin: origin,
+      );
     }
   }
 

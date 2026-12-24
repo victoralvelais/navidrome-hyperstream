@@ -344,32 +344,97 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
     final artist = source.available
         ? track.artist
         : '${track.artist} · Unavailable';
-    if (source.alternates.isEmpty) {
+    final choices = search?.choices[track.id];
+    if (choices == null) {
       return Text(artist, maxLines: 1, overflow: TextOverflow.ellipsis);
     }
 
     final names = {
       for (final entry in sources.onlineSources) entry.id: entry.name,
     };
-    final sourceIds = [
-      source.sourceId,
-      ...source.alternates.map((ref) => ref.sourceId),
-    ];
+    final sourceIds = choices.map((t) => t.source!.sourceId).toSet();
     final sourceNames =
         sourceIds.map((id) => names[id] ?? musicSourceName(id)).toList()
           ..sort();
-    final count = '${sourceIds.length} sources';
+    final count = sourceIds.length == 1
+        ? '${choices.length} versions'
+        : '${sourceIds.length} sources';
     final details = '$count: ${sourceNames.join(', ')}';
     return Tooltip(
       message: details,
       excludeFromSemantics: true,
-      child: Text(
-        '$count · $artist',
-        semanticsLabel: '$artist. $details',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
+      child: InkWell(
+        onTap: () => _chooseSource(track, choices, names),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: Text(
+                '$count · $artist',
+                semanticsLabel: '$artist. $details',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const AppIcon(Icons.expand_more, size: 16),
+          ],
+        ),
       ),
     );
+  }
+
+  Future<void> _chooseSource(
+    Track track,
+    List<Track> choices,
+    Map<String, String> names,
+  ) async {
+    // Snapshot the queue while later providers may still be publishing.
+    final queue = tracks.where((t) => t.source!.available).toList();
+    final index = queue.indexOf(track);
+    if (index < 0) return;
+    final choice = await showModalBottomSheet<Track>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            ListTile(title: Text('Choose a source for ${track.title}')),
+            for (final item in choices)
+              ListTile(
+                leading: _artwork(
+                  item.source!.sourceId,
+                  item.source!.artwork,
+                  40,
+                ),
+                title: Text(
+                  names[item.source!.sourceId] ??
+                      musicSourceName(item.source!.sourceId),
+                ),
+                subtitle: Text(
+                  [
+                    if (item.album.isNotEmpty) item.album,
+                    item.artist,
+                    if (item.duration > Duration.zero)
+                      '${item.duration.inMinutes}:${(item.duration.inSeconds % 60).toString().padLeft(2, '0')}',
+                    if (choices
+                            .where(
+                              (t) =>
+                                  t.source!.sourceId == item.source!.sourceId,
+                            )
+                            .length >
+                        1)
+                      'Version ${choices.where((t) => t.source!.sourceId == item.source!.sourceId).toList().indexOf(item) + 1}',
+                  ].join(' · '),
+                ),
+                onTap: () => Navigator.pop(context, item),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || choice == null) return;
+    queue[index] = choice;
+    await widget.playback.playAlbum(widget.client, queue, index);
   }
 
   List<Widget> _results() => [

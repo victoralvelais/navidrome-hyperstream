@@ -56,11 +56,107 @@ void main() {
           b,
           row('mornye:deezer', 'Song (Live)'),
         ]).length,
-        3,
+        2,
       );
-      expect(OnlineSearch.groupRecordings([a, b, b]).length, 3);
+      expect(OnlineSearch.groupRecordings([a, b, b]).length, 1);
     },
   );
+  test(
+    'keeps individual catalog choices and only attaches verified audio IDs',
+    () {
+      Track row(
+        String provider,
+        String id, {
+        String title = 'Paranoia',
+        String artist = 'KENTENSHI',
+        String album = 'Paranoia',
+        int ms = 180000,
+        String? code,
+      }) => Track(
+        id: '$provider/$id',
+        title: title,
+        artist: artist,
+        album: album,
+        duration: Duration(milliseconds: ms),
+        source: SourceReference(
+          sourceId: provider,
+          trackId: id,
+          isrc: code,
+          catalogMetadata: (title: title, artist: artist, durationMs: ms),
+        ),
+      );
+      const code = 'USABC2200123';
+      final choices = <String, List<Track>>{};
+      final rows = [
+        row('mornye:spotify-web', 'edition1', artist: 'kentenshi'),
+        row('mornye:amazon', 'amazon', code: code, title: 'paranoia'),
+        row('mornye:qobuz-web', 'qobuz', code: code),
+        row('mornye:spotify-web', 'edition2', code: code),
+        row('mornye:soundcloud', 'sc'),
+        row('mornye:ytmusic-spotiflac', 'yt', ms: 0),
+        row('mornye:spotify-web', 'collab', artist: "D'usse Jones, KENTENSHI"),
+        row('mornye:amazon', 'conflict', code: 'USABC2200124'),
+        row('mornye:qobuz-web', 'live', title: 'Paranoia (Live)'),
+        row('mornye:soundcloud', 'long', ms: 199000),
+      ];
+      final grouped = OnlineSearch.groupRecordings(
+        rows,
+        choices: choices,
+      ).toList();
+      expect(grouped, hasLength(5));
+      expect(choices[grouped.first.id], orderedEquals(rows.take(6)));
+      expect(grouped.first.source!.alternates.map((a) => a.trackId), ['qobuz']);
+      final releases = [
+        row(
+          'mornye:amazon',
+          'a',
+          title: 'Young Girl A',
+          artist: 'siinamota',
+          album: 'Album',
+          code: code,
+        ),
+        row(
+          'mornye:qobuz-web',
+          'b',
+          title: 'Young Girl A',
+          artist: 'siinamota',
+          album: 'Single',
+          code: code,
+        ),
+        row(
+          'mornye:deezer',
+          'c',
+          title: 'Young Girl A (one day)',
+          artist: 'siinamota',
+          code: code,
+        ),
+      ];
+      final sparse = row(
+        'mornye:amazon',
+        'sparse',
+        title: 'Young Girl A',
+        artist: 'siinamota',
+        album: '',
+        ms: 0,
+      );
+      expect(OnlineSearch.groupRecordings([sparse, ...releases]), hasLength(2));
+      expect(
+        OnlineSearch.groupRecordings([
+          sparse,
+          ...releases,
+          row(
+            'mornye:spotify-web',
+            'long-version',
+            title: 'Young Girl A',
+            artist: 'siinamota',
+            ms: 250000,
+          ),
+        ]),
+        hasLength(4),
+      );
+    },
+  );
+
   test('publishes fast results, ranks across sources, keeps versions and stable ties', () async {
     final slow = Completer<SourceSearch>();
     final spotify = FakeProvider('mornye:spotify-web', (_, _) => slow.future);
@@ -95,10 +191,10 @@ void main() {
     expect(search.tracks.first.title, 'Night Drive');
     expect(
       search.tracks.where((t) => t.title == 'Night Drive Remix'),
-      hasLength(2),
+      hasLength(1),
     );
     expect(
-      search.tracks.map((t) => t.source!.sourceId),
+      search.choices.values.single.map((t) => t.source!.sourceId),
       containsAll([spotify.id, sc.id]),
     );
     expect(search.busy, false);
@@ -167,7 +263,11 @@ void main() {
       expect(search.issues.single.source.id, bad.id);
       fail = false;
       await search.retry(search.issues.single);
-      expect(search.tracks, hasLength(2));
+      expect(search.tracks, hasLength(1));
+      expect(
+        search.choices[search.tracks.single.id]!.map((track) => track.source!.sourceId),
+        unorderedEquals([good.id, bad.id]),
+      );
       expect(search.issues, isEmpty);
       expect([good.calls, bad.calls], [1, 2]);
     },

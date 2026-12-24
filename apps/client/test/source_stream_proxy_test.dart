@@ -8,6 +8,7 @@ import 'package:hyperstream_client/models/source_reference.dart';
 import 'package:hyperstream_client/services/external_provider.dart';
 import 'package:hyperstream_client/services/external_sources.dart';
 import 'package:hyperstream_client/services/music_provider.dart';
+import 'package:hyperstream_client/services/playback_diagnostics.dart';
 import 'package:hyperstream_client/services/source_stream_proxy.dart';
 
 const _spotifyTrack = SourceReference(
@@ -537,7 +538,8 @@ void main() {
       expect((await http.get(proxy.uri(otherTrack))).statusCode, 502);
       expect(proxy.failureFor(otherTrack)?.retryable, isTrue);
       expect(proxy.failureFor(track)?.retryable, isFalse);
-      expect((await http.get(firstUrl)).bodyBytes, [1, 2, 3]);
+      expect((await http.get(firstUrl)).statusCode, 502);
+      expect((await http.get(proxy.uri(track))).bodyBytes, [1, 2, 3]);
       expect(proxy.failureFor(track), isNull);
       expect(proxy.failureFor(otherTrack)?.retryable, isTrue);
       await proxy.restart();
@@ -577,6 +579,60 @@ void main() {
       expect(sources.issue.value, isNull);
     },
   );
+  for (final (name, failure) in [
+    (
+      'exhausted resolution',
+      SourceException(
+        'Audio candidates exhausted',
+        retryable: false,
+        facts: PlaybackFailureFacts.read('timeout'),
+      ),
+    ),
+    ('verification required', ProviderVerificationRequired('tidal-web')),
+  ]) {
+    test('$name is resolved once per native URL and source revision', () async {
+      final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => upstream.close(force: true));
+      upstream.listen((request) async {
+        request.response.add([1, 2, 3]);
+        await request.response.close();
+      });
+      var resolves = 0;
+      final proxy = SourceStreamProxy(
+        sources,
+        resolve: (_) async {
+          if (++resolves == 1) throw failure;
+          return SourceStreamMedia(
+            uri: Uri.parse('http://127.0.0.1:${upstream.port}/fresh'),
+          );
+        },
+      );
+      await proxy.start();
+      addTearDown(proxy.close);
+      final oldUrl = proxy.uri(track);
+      expect((await http.get(oldUrl)).statusCode, 502);
+      final repeated = await Future.wait([
+        http.head(oldUrl),
+        http.get(oldUrl, headers: {'Range': 'bytes=0-1'}),
+        http.get(oldUrl),
+      ]);
+      expect(repeated.map((response) => response.statusCode), [502, 502, 502]);
+      expect(proxy.failureFor(track), same(failure));
+      expect(resolves, 1);
+
+      final newUrl = proxy.uri(track);
+      expect(newUrl, isNot(oldUrl));
+      expect((await http.get(newUrl)).bodyBytes, [1, 2, 3]);
+      expect(proxy.failureFor(track), isNull);
+      expect((await http.get(oldUrl)).statusCode, 502);
+      expect(resolves, 2);
+
+      sources.revision++;
+      expect((await http.get(oldUrl)).bodyBytes, [1, 2, 3]);
+      expect(resolves, 3);
+    });
+  }
+
   test('a failed transport is resolved afresh on the next Play request', () async {
     final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     upstream.listen((r) async {

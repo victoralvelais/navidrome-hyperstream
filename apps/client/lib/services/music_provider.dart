@@ -15,11 +15,14 @@ class SourceException implements Exception {
     this.retryable = true,
     this.facts,
     this.skipFallback = false,
+    this.failureOrigin,
   });
   final String message;
   final bool retryable;
   final PlaybackFailureFacts? facts;
   final bool skipFallback;
+  // A failed session preflight did not reach the requested provider method.
+  final AvailabilityFailureOrigin? failureOrigin;
   @override
   String toString() => message;
 }

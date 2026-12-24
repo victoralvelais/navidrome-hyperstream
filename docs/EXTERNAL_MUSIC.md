@@ -94,11 +94,20 @@ marks. The badge identifies the catalog result. Now Playing identifies the
 source that supplies audio. Sending a song to a folder still uses its original
 catalog selection and import settings.
 
-All sources search groups playable copies when each provider has a single
-candidate with the same valid recording code (ISRC), title and artist, and
-all durations agree within two seconds. Conflicting versions or missing
-identifiers stay separate. Opening a single source, a link, an album or a
-playlist keeps that selection and its order.
+In **All sources**, tap a song to play or tap the source or version count
+to select an individual catalog entry. The count includes catalog results
+such as Spotify. It does not guarantee that every service can play the song.
+Single-source searches, pasted links, albums and playlists keep their own
+entries and order.
+
+Grouping compares full titles and artist credits, ignoring case and extra
+spaces. Durations must agree within two seconds when both are known. Different
+valid recording codes (ISRCs), artist credits or edition titles stay separate.
+Album information can corroborate a missing duration. A title-and-artist-only
+entry can appear in a single matching group when there is no competing version.
+Those entries remain available for manual selection. Only enabled audio
+providers with matching recording codes and corroborating title, artist and
+duration can become automatic alternatives from the group.
 
 ### Playback details and quality
 
@@ -139,8 +148,11 @@ upstream service has been fixed or bypass verification.
 
 For failed availability checks, `availability_failure_origin` distinguishes
 a signed session check (`sessionPreflight`), a provider's returned response
-(`providerResponse`) and a thrown host error (`hostCall`). A host error alone
-does not identify the remote service that rejected a request.
+(`providerResponse`) and a thrown host error (`hostCall`). Other failed
+extension calls, including resolution and file preparation, report this as
+`failure_origin`. A host error alone cannot identify which remote service
+rejected a request. A cancelled search is reported as `cancelled` when no
+other error was detected.
 
 Reports also include operation numbers and known method names, plus temporary
 recording numbers assigned in memory. A `match` event links Spotify's catalog
@@ -152,8 +164,12 @@ assign a fresh number to an old entry after 512 distinct recordings.
 Qobuz resolution failures include sanitized `provider_failures` entries with
 candidate ordinals, quality codes, recognized service codes and retry modes.
 Unknown codes are reported as `UNRECOGNIZED`, never copied as arbitrary text.
-An exhausted provider chain stops automatic player retries; manual Play remains
-available. Network interruptions can still recover automatically. Errors are
+The label `all-audio-providers-failed` describes the attempts inside Qobuz.
+Other enabled HyperStream sources may still be able to play that recording.
+An exhausted chain stops automatic player retries. Repeated native byte-range
+requests for the same failed load reuse its terminal result. Pressing Play
+again or completing verification starts a fresh attempt. Network interruptions
+can still recover automatically. Errors are
 scoped to their recording, so a different queued song's preload cannot overwrite
 the current error. Selecting Spotify can match a different edition on the chosen
 audio provider; success there does not guarantee that every direct result works.
@@ -162,8 +178,10 @@ audio provider; success there does not guarantee that every direct result works.
 
 Install either source in **Home > Music sources** and complete verification
 if requested. Search all sources or hold **Online** to search one catalog.
-These extensions prepare audio privately before playback. Startup time depends
-on the recording size and connection. Only permitted, unprotected full audio
+These extensions prepare audio privately before playback. A successful
+`hyperstreamResolve` can mean the file still needs preparation. Check
+`hyperstreamDownload` and the player outcome to see how far it got. Startup
+time depends on the recording size and connection. Only permitted, unprotected full audio
 can play through this integration. A catalog hit alone does not confirm
 playability. The default gateway is shared with Tidal and Qobuz.
 
@@ -278,6 +296,17 @@ Bad stream URLs are evicted, while normal native seek/preload cancellations
 retain prepared audio. A pending verification for one service does not block
 unrelated sources. Recovery remains bounded and cannot make an unavailable
 recording or rejected provider session playable.
+
+If Qobuz exhausts its audio routes with HTTP 400, Amazon reports an
+unavailable recording during preparation, or Deezer returns an unclassified
+preparation error without an HTTP status, HyperStream can check for another
+copy. It can request missing catalog details once, within two seconds and the
+remaining playback budget. A confirmed ID and compatible metadata let it
+check known alternatives first. A matched Tidal recording that fails to
+resolve without a classified reason or HTTP status can also yield to the next
+eligible source. Verification, session preflight failures, explicit provider
+stops and licensing restrictions still take precedence. A short quality
+check timing out leaves the full playback attempt available.
 
 ### Plugin updates
 

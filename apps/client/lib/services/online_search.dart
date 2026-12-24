@@ -39,6 +39,7 @@ class OnlineSearch extends ChangeNotifier {
   bool _started = false;
   String? error;
   List<Track> tracks = const [];
+  final choices = <String, List<Track>>{};
   List<SourceAlbum> albums = const [];
   List<SourceArtist> artists = const [];
   List<OnlineSearchIssue> get issues =>
@@ -202,9 +203,17 @@ class OnlineSearch extends ChangeNotifier {
             );
     });
     final ranked = songRows.map((r) => r.$1);
+    choices.clear();
     tracks = List.unmodifiable(
       sources.searchSource == null && PastedLink.parse(query) == null
-          ? groupRecordings(ranked)
+          ? groupRecordings(
+              ranked,
+              choices: choices,
+              audioSources: sources.extensions?.enabled
+                  .where((e) => e.audio)
+                  .map((e) => 'mornye:${e.id}')
+                  .toSet(),
+            )
           : ranked,
     );
     albums = List.unmodifiable(albumRows.map((r) => r.$1));
@@ -218,40 +227,130 @@ class OnlineSearch extends ChangeNotifier {
     ]);
   }
 
-  static Iterable<Track> groupRecordings(Iterable<Track> ranked) sync* {
-    final byCode = <String, List<SourceReference>>{};
+  static Iterable<Track> groupRecordings(
+    Iterable<Track> ranked, {
+    Map<String, List<Track>>? choices,
+    Set<String>? audioSources,
+  }) sync* {
+    final groups = <List<Track>>[];
+    final buckets = <(String, String), List<List<Track>>>{};
+    final seen = <String>{};
     for (final track in ranked) {
-      final source = track.source;
-      final code = recordingCode(source?.isrc);
-      if (source != null && code != null && source.available) {
-        (byCode[code] ??= []).add(source);
+      final ref = track.source;
+      if (ref != null && !seen.add(ref.identity)) continue;
+      final key = (_catalogText(track.title), _catalogText(track.artist));
+      final bucket = buckets.putIfAbsent(key, () => []);
+      final matches = bucket.where(
+        (group) => group.every((other) => _compatible(other, track)),
+      );
+      if (matches.length == 1) {
+        matches.single.add(track);
+      } else {
+        final group = [track];
+        groups.add(group);
+        bucket.add(group);
       }
     }
-    final emitted = <String>{};
-    for (final track in ranked) {
-      final source = track.source;
-      final code = recordingCode(source?.isrc);
-      final rows = byCode[code];
-      if (source == null ||
-          !source.available ||
-          code == null ||
-          rows == null ||
-          rows.length < 2 ||
-          rows.map((r) => r.sourceId).toSet().length != rows.length ||
-          !rows.every(
-            (r) => rows.every(
-              (s) => sameCatalogRecording(r.catalogMetadata, s.catalogMetadata),
-            ),
-          )) {
-        yield track;
-      } else if (emitted.add(code)) {
-        yield track.withActivity(
-          recording: source.withAlternates(
-            rows.where((r) => r != source).toList(),
-          ),
-        );
+    // Some catalogs provide only a title and artist. Offer those rows as
+    // explicit choices only when a single corroborated group can receive them.
+    final folded = <List<Track>>{};
+    for (final bucket in buckets.values) {
+      final established = bucket.where((g) => g.length > 1).toList();
+      for (final singleton in bucket.where((g) => g.length == 1)) {
+        final track = singleton.single;
+        if (track.duration > Duration.zero ||
+            track.source?.available != true ||
+            recordingCode(track.source?.isrc) != null ||
+            !{'', 'unknown album'}.contains(_catalogText(track.album))) {
+          continue;
+        }
+        // A competing catalog version makes title and artist insufficient.
+        if (established.length != 1 ||
+            bucket.any(
+              (g) =>
+                  g != established.single &&
+                  g != singleton &&
+                  g.any(
+                    (t) =>
+                        t.duration > Duration.zero ||
+                        recordingCode(t.source?.isrc) != null,
+                  ),
+            )) {
+          continue;
+        }
+        established.single.add(track);
+        folded.add(singleton);
       }
     }
+    for (final group in groups) {
+      if (folded.contains(group)) continue;
+      if (group.length == 1) {
+        yield group.first;
+        continue;
+      }
+      final first = group.firstWhere(
+        (t) =>
+            recordingCode(t.source?.isrc) != null &&
+            (audioSources?.contains(t.source!.sourceId) ?? true),
+        orElse: () => group.firstWhere(
+          (t) => recordingCode(t.source?.isrc) != null,
+          orElse: () => group.first,
+        ),
+      );
+      choices?[first.id] = List.unmodifiable(group);
+      final ref = first.source!;
+      final code = recordingCode(ref.isrc);
+      final verified = [
+        for (final other in group.map((t) => t.source!))
+          if (code != null &&
+              other.sourceId != 'mornye:spotify-web' &&
+              (audioSources?.contains(other.sourceId) ?? true) &&
+              code == recordingCode(other.isrc) &&
+              other.sourceId != ref.sourceId &&
+              sameCatalogRecording(ref.catalogMetadata, other.catalogMetadata))
+            other,
+      ];
+      yield verified.isEmpty
+          ? first
+          : first.withActivity(recording: ref.withAlternates(verified));
+    }
+  }
+
+  static String _catalogText(String value) =>
+      value.toLowerCase().trim().replaceAll(RegExp(r'\s+'), ' ');
+
+  // Called only within an exact full-title/artist bucket. Never discard edition
+  // suffixes, additional artist credits or punctuation to manufacture a match.
+  static bool _compatible(Track a, Track b) {
+    final left = a.source, right = b.source;
+    if (left == null || right == null || !left.available || !right.available) {
+      return false;
+    }
+    if (const {
+          '',
+          'untitled track',
+          'unknown title',
+        }.contains(_catalogText(a.title)) ||
+        const {
+          '',
+          'unknown artist',
+          'various artists',
+        }.contains(_catalogText(a.artist))) {
+      return false;
+    }
+    final ac = recordingCode(left.isrc), bc = recordingCode(right.isrc);
+    if (ac != null && bc != null && ac != bc) return false;
+    final album = _catalogText(a.album), otherAlbum = _catalogText(b.album);
+    final hasAlbum = album.isNotEmpty && album != 'unknown album';
+    final hasOther = otherAlbum.isNotEmpty && otherAlbum != 'unknown album';
+    final verifiedCode = ac != null && ac == bc;
+    if (!verifiedCode && hasAlbum && hasOther && album != otherAlbum) {
+      return false;
+    }
+    if (a.duration > Duration.zero && b.duration > Duration.zero) {
+      return (a.duration - b.duration).inMilliseconds.abs() <= 2000;
+    }
+    return hasAlbum && hasOther && album == otherAlbum;
   }
 
   static final _words = RegExp(r'[\p{L}\p{N}]+', unicode: true);

@@ -473,6 +473,25 @@ void main() {
       tester.widget<Text>(find.textContaining('3 sources · ')).semanticsLabel,
       '${recording['artists']}. $details',
     );
+    for (final width in [320.0, 390.0]) {
+      await tester.binding.setSurfaceSize(Size(width, 700));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.textContaining('3 sources · '));
+      await tester.tap(find.textContaining('3 sources · '));
+      await tester.pumpAndSettle();
+      expect(find.text('Choose a source for Shared recording'), findsOneWidget);
+      for (final name in ['SoundCloud', 'Tidal', 'YouTube Music']) {
+        expect(
+          find.descendant(
+            of: find.byType(BottomSheet),
+            matching: find.text(name),
+          ),
+          findsOneWidget,
+        );
+      }
+      Navigator.of(tester.element(find.byType(BottomSheet))).pop();
+      await tester.pumpAndSettle();
+    }
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });

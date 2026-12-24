@@ -13,16 +13,18 @@ The user has confirmed working playback on Windows and a sideloaded iPhone build
 
 ## Development handoff
 
-**0.71.0** brings the 0.70.2 playback work, Bandcamp and source updates
-together on `main`. The latest physical iPhone report is from **0.70.2**.
+**0.71.1** addresses the duplicate search results, repeated failed audio requests
+and missed fallback opportunities reported on **0.71.0 build 104**. Recheck
+the reported songs and source picker on a physical iPhone after sideloading.
 For packaged builds, use the annotated version tag to find the exact commit,
 GitHub Actions run and attempt. The local release helper writes
 `releases/latest.json` only after checking both platform packages.
 
 - **Music sources** includes opt-in Amazon Music and Deezer, automatic plugin
   checks, installed versions and a preferred streaming quality.
-  Search groups exact recordings across sources. Playback can move to another
-  provider before audio starts when the current one is rate-limited.
+  In All sources, tap a song to play or its source count to see catalog
+  entries. Playback can try a verified copy if the chosen source fails
+  before audio starts.
 - **Camera** downloads the selected audio independently of player state and
   checks that a partial-content response contains the complete song. Keep
   original takes when soundtrack export needs a retry.

@@ -1,10 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hyperstream_client/features/player/player_controls.dart';
+import 'package:hyperstream_client/models/library.dart';
+import 'package:hyperstream_client/models/source_reference.dart';
+import 'package:hyperstream_client/services/music_provider.dart';
 import 'package:hyperstream_client/services/navidrome_client.dart';
 import 'package:hyperstream_client/services/playback_diagnostics.dart';
 import 'package:hyperstream_client/services/playback_service.dart';
@@ -21,10 +25,12 @@ class _Recovery {
     FakePlayer? player,
     this.resetSourcePlayback,
     this.songPlaybackStore,
+    this.sourceFailure,
   }) : player = player ?? FakePlayer();
   final FakePlayer player;
   final SongPlaybackStore? songPlaybackStore;
   final Future<void> Function()? resetSourcePlayback;
+  final SourceException? Function(SourceReference)? sourceFailure;
   final diagnostics = PlaybackDiagnostics();
   final client = AccountClient(
     serverUrl: 'https://example.test',
@@ -39,6 +45,8 @@ class _Recovery {
     playbackStore: (_) => store,
     artworkLoader: (_, _) async => null,
     resetSourcePlayback: resetSourcePlayback,
+    sourceStreamUri: (_) => Uri.parse('http://127.0.0.1/audio'),
+    sourceFailure: sourceFailure,
     diagnostics: diagnostics,
   );
 
@@ -191,6 +199,59 @@ void main() {
       await tester.pumpAndSettle();
       expect(f.playback.error.value, isNull);
       expect(f.player.playing, true);
+      await f.close(tester);
+    },
+  );
+  testWidgets(
+    'native load reports a terminal source failure once and waits for Play',
+    (tester) async {
+      final loadGate = Completer<void>();
+      SourceException? sourceFailure = SourceException(
+        'Audio candidates exhausted',
+        retryable: false,
+        facts: PlaybackFailureFacts.read('timeout'),
+      );
+      var resets = 0;
+      final f = _Recovery(
+        player: FakePlayer()..loadGate = loadGate,
+        sourceFailure: (_) => sourceFailure,
+        resetSourcePlayback: () async {
+          resets++;
+          sourceFailure = null;
+        },
+      );
+      const song = Track(
+        id: 'external-song',
+        title: 'First',
+        artist: 'Artist',
+        album: 'Album',
+        duration: Duration(minutes: 3),
+        source: SourceReference(sourceId: 'mornye:tidal-web', trackId: 'one'),
+      );
+      final loading = f.playback.playAlbum(f.client, [song], 0);
+      await tester.pump();
+      final nativeFailure = PlayerException(-1008, 'private native error', 0);
+      f.player.errors.add(nativeFailure);
+      f.player.errors.add(nativeFailure);
+      loadGate.completeError(nativeFailure);
+      await loading;
+      await tester.pump(const Duration(seconds: 10));
+
+      final report = jsonDecode(f.diagnostics.report()) as Map<String, dynamic>;
+      final events = (report['events'] as List).cast<Map<String, dynamic>>();
+      final failures = events.where(
+        (event) => event['stage'] == 'player' && event['outcome'] == 'failed',
+      );
+      expect(failures.single['native_code'], -1008);
+      expect(f.playback.error.value, 'Audio candidates exhausted');
+      expect(f.playback.reconnecting, isFalse);
+      expect(resets, 0);
+
+      f.player.loadGate = null;
+      await f.playback.play();
+      expect(resets, 1);
+      expect(f.playback.error.value, isNull);
+      expect(f.player.playing, isTrue);
       await f.close(tester);
     },
   );

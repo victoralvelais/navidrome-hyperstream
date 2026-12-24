@@ -836,6 +836,18 @@ void main() {
 
   for (final (isrc, failure, fallsBack) in [
     ('US-ABC-24-12345', 'HTTP 429', true),
+    ('US-ABC-24-12345', 'All Qobuz download providers failed: HTTP 400', true),
+    ('US-ABC-24-12345', 'HTTP 400', false),
+    (
+      'US-ABC-24-12345',
+      'All Qobuz download providers failed: HTTP 400 request_auth_invalid',
+      false,
+    ),
+    (
+      'US-ABC-24-12345',
+      'All Qobuz download providers failed: HTTP 400 HTTP 403',
+      false,
+    ),
     ('US-ABC-24-12345', 'HTTP 403', false),
     ('US-ABC-24-12345', 'HTTP 429 rights restricted', false),
     (null, 'HTTP 429', false),
@@ -869,9 +881,7 @@ void main() {
           expect(args.first, '$id-match');
           if (method == 'getTrack') {
             return {
-              'isrc': id == 'ytmusic-spotiflac'
-                  ? 'USABC2412346'
-                  : 'usabc2412345',
+              'isrc': id == 'soundcloud' ? 'usabc2412345' : 'USABC2412346',
             };
           }
           expect(id, 'soundcloud');
@@ -887,6 +897,10 @@ void main() {
         expect(calls, [
           ('qobuz-web', 'hyperstreamResolve'),
           if (fallsBack) ...[
+            if (failure.contains('HTTP 400')) ...[
+              ('tidal-web', 'checkAvailability'),
+              ('tidal-web', 'getTrack'),
+            ],
             ('ytmusic-spotiflac', 'checkAvailability'),
             ('ytmusic-spotiflac', 'getTrack'),
             ('soundcloud', 'checkAvailability'),
@@ -897,6 +911,511 @@ void main() {
       },
     );
   }
+
+  for (final (scenario, detail, alternate, recovers) in [
+    (
+      'matching details',
+      {..._searchRecording, 'isrc': 'USABC2412345'},
+      {..._searchRecording, 'id': 'tidal-match', 'isrc': 'USABC2412345'},
+      true,
+    ),
+    (
+      'sparse detail',
+      {'id': 'searched-recording', 'isrc': 'USABC2412345'},
+      null,
+      false,
+    ),
+    ('missing recording code', _searchRecording, null, false),
+    (
+      'different original ID',
+      {..._searchRecording, 'id': 'wrong-id', 'isrc': 'USABC2412345'},
+      null,
+      false,
+    ),
+    (
+      'alternate with duplicate code and conflicting duration',
+      {..._searchRecording, 'isrc': 'USABC2412345'},
+      {
+        ..._searchRecording,
+        'id': 'tidal-match',
+        'isrc': 'USABC2412345',
+        'duration_ms': 1210000,
+      },
+      false,
+    ),
+  ]) {
+    test('Direct Qobuz enriches identity once ($scenario)', () async {
+      final track = MornyeProvider.parseSearch('qobuz-web', [
+        {..._searchRecording, 'item_type': 'track'},
+      ]).tracks.single.source!;
+      final calls = <(String, String)>[];
+      operation = (request) async {
+        if (request['op'] == 'pending') return null;
+        final id = request['id'] as String;
+        final method = request['method'] as String;
+        calls.add((id, method));
+        switch ((id, method)) {
+          case ('qobuz-web', 'hyperstreamResolve'):
+            return {
+              'success': false,
+              'error_message': 'All Qobuz download providers failed: HTTP 400',
+            };
+          case ('qobuz-web', 'getTrack'):
+            expect(request['args'], [track.trackId]);
+            return detail;
+          case ('tidal-web', 'checkAvailability'):
+            expect(request['args'], [
+              'USABC2412345',
+              'Song',
+              'Artist',
+              {'duration_ms': 120000},
+            ]);
+            return {'available': true, 'track_id': 'tidal-match'};
+          case ('tidal-web', 'getTrack'):
+            return alternate;
+          case ('tidal-web', 'hyperstreamResolve'):
+            return {'url': 'https://media.example.test/audio'};
+          case (_, 'checkAvailability'):
+            return {'available': false};
+        }
+        fail('Unexpected provider call: $id $method');
+      };
+      final result = MornyeAcquisition(sources)
+          .resolve(track, Completer<void>().future);
+      if (recovers) {
+        expect(await result, containsPair('sourceId', 'mornye:tidal-web'));
+      } else {
+        await expectLater(
+          result,
+          throwsA(
+            isA<SourceException>()
+                .having((error) => error.retryable, 'retryable', false)
+                .having(
+                  (error) => error.facts?.reasons,
+                  'reasons',
+                  contains(
+                    alternate == null
+                        ? 'insufficient-recording-metadata'
+                        : 'all-audio-providers-failed',
+                  ),
+                ),
+          ),
+        );
+      }
+      expect(calls.where((call) => call.$1 == 'qobuz-web'), [
+        ('qobuz-web', 'hyperstreamResolve'),
+        ('qobuz-web', 'getTrack'),
+      ]);
+      if (alternate == null) expect(calls, hasLength(2));
+      if (!recovers) {
+        expect(
+          calls.where((call) => call.$2 == 'hyperstreamResolve'),
+          hasLength(1),
+        );
+      }
+    });
+  }
+
+  test(
+    'Direct Qobuz skips enrichment when the search identity is sparse',
+    () async {
+      final track = MornyeProvider.parseSearch('qobuz-web', [
+        {'id': 'sparse', 'name': 'Song', 'item_type': 'track'},
+      ]).tracks.single.source!;
+      operation = (request) async {
+        if (request['op'] == 'pending') return null;
+        expect(
+          (request['id'], request['method']),
+          ('qobuz-web', 'hyperstreamResolve'),
+        );
+        return {
+          'success': false,
+          'error_message': 'All Qobuz download providers failed: HTTP 400',
+        };
+      };
+      await expectLater(
+        MornyeAcquisition(sources).resolve(track, Completer<void>().future),
+        throwsA(
+          isA<SourceException>()
+              .having((error) => error.retryable, 'retryable', false)
+              .having(
+                (error) => error.message,
+                'message',
+                contains('same recording could not be verified'),
+              ),
+        ),
+      );
+    },
+  );
+
+  for (final (method, failure, flags, recovers)
+      in <(String, String, Map<String, dynamic>, bool)>[
+        ('hyperstreamResolve', 'Provider call failed', {}, true),
+        ('checkAvailability', 'Provider call failed', {}, false),
+        (
+          'hyperstreamResolve',
+          'Provider call failed',
+          {'skip_fallback': true},
+          false,
+        ),
+        (
+          'hyperstreamResolve',
+          'Provider call failed',
+          {'session_preflight': true},
+          false,
+        ),
+        ('hyperstreamResolve', 'HTTP 403 rights restricted', {}, false),
+        ('hyperstreamResolve', 'preview url only', {}, false),
+        ('hyperstreamResolve', 'HTTP 401 request_auth_invalid', {}, false),
+        ('hyperstreamResolve', 'request cancelled', {}, false),
+      ]) {
+    test(
+      'Spotify moves past Qobuz 403 and scopes Tidal $method failure ($failure $flags)',
+      () async {
+        await sources.choose(audio: 'qobuz-web');
+        final calls = <(String, String)>[];
+        operation = (request) async {
+          if (request['op'] == 'pending') return null;
+          final id = request['id'] as String;
+          final called = request['method'] as String;
+          calls.add((id, called));
+          switch ((id, called)) {
+            case ('spotify-web', 'getTrack'):
+              return _spotifyMetadata;
+            case ('qobuz-web', 'checkAvailability'):
+              return {'available': false, 'reason': 'HTTP 403 access denied'};
+            case ('tidal-web', _) when called == method:
+              return {'success': false, 'error_message': failure, ...flags};
+            case ('ytmusic-spotiflac', 'checkAvailability'):
+              return {
+                'success': false,
+                'error_message': 'provider_unavailable',
+              };
+            case (_, 'checkAvailability'):
+              return {'available': true, 'track_id': '$id-match'};
+            case ('soundcloud', 'hyperstreamResolve'):
+              expect(request['args'].first, 'soundcloud-match');
+              return {'url': 'https://media.example.test/audio'};
+          }
+          fail('Unexpected provider call: $id $called');
+        };
+        final result = MornyeAcquisition(sources)
+            .resolve(_spotifyRecording, Completer<void>().future);
+        if (recovers) {
+          expect(await result, containsPair('sourceId', 'mornye:soundcloud'));
+        } else {
+          await expectLater(result, throwsA(isA<SourceException>()));
+        }
+        expect(calls, [
+          ('spotify-web', 'getTrack'),
+          ('qobuz-web', 'checkAvailability'),
+          ('tidal-web', 'checkAvailability'),
+          if (method == 'hyperstreamResolve') ('tidal-web', method),
+          if (recovers) ...[
+            ('ytmusic-spotiflac', 'checkAvailability'),
+            ('soundcloud', 'checkAvailability'),
+            ('soundcloud', 'hyperstreamResolve'),
+          ],
+        ]);
+      },
+    );
+  }
+
+  for (final (provider, downloadFailure, recovers) in [
+    ('amazon', 'recording_unavailable', true),
+    ('amazon', 'recording_unavailable HTTP 403 territory_restricted', false),
+    ('deezer', 'provider call failed', true),
+    ('deezer', 'HTTP 403 request_auth_invalid', false),
+  ]) {
+    test(
+      '$provider preparation recovery follows verification ($downloadFailure)',
+      () async {
+        sources.extensions = [
+          ...sources.extensions,
+          MornyeExtension(extension(provider)),
+        ];
+        final search = {
+          'id': '$provider-selection',
+          'name': 'paranoia',
+          'artists': 'KENTENSHI',
+          'duration_ms': provider == 'amazon' ? 0 : 129000,
+          'item_type': 'track',
+        };
+        final track = MornyeProvider.parseSearch(provider, [
+          search,
+        ]).tracks.single.source!;
+        var verified = false;
+        final calls = <(String, String)>[];
+        operation = (request) async {
+          final id = request['id'] as String;
+          if (request['op'] == 'pending') {
+            return !verified
+                ? {'auth_url': 'https://example.test/verify'}
+                : null;
+          }
+          if (request['op'] == 'verify') {
+            verified = true;
+            return null;
+          }
+          final method = request['method'] as String;
+          calls.add((id, method));
+          switch ((id, method)) {
+            case (final source, 'hyperstreamResolve') when source == provider:
+              return verified
+                  ? {'prepare': true}
+                  : {'needs_verification': true};
+            case (final source, 'hyperstreamDownload') when source == provider:
+              return {'success': false, 'error_code': downloadFailure};
+            case (final source, 'getTrack') when source == provider:
+              expect(request['args'], [track.trackId]);
+              return {...search, 'isrc': 'USABC2412345', 'duration_ms': 129000};
+            case ('tidal-web', 'checkAvailability'):
+              expect(request['args'], [
+                'USABC2412345',
+                'paranoia',
+                'KENTENSHI',
+                {'duration_ms': 129000},
+              ]);
+              return {'available': true, 'track_id': 'tidal-match'};
+            case ('tidal-web', 'getTrack'):
+              return {
+                ...search,
+                'id': 'tidal-match',
+                'isrc': 'USABC2412345',
+                'duration_ms': 129000,
+              };
+            case ('tidal-web', 'hyperstreamResolve'):
+              return {'url': 'https://media.example.test/audio'};
+          }
+          fail('Unexpected provider call: $id $method');
+        };
+        Future<String> play() =>
+            MornyeAcquisition(sources)
+                .playback(track, Completer<void>().future)
+                .next((result, prepare, _) async {
+                  if (result['prepare'] == true) await prepare();
+                  return result['sourceId'] as String;
+                });
+        await expectLater(play(), throwsA(isA<ProviderVerificationRequired>()));
+        expect(calls, [(provider, 'hyperstreamResolve')]);
+        expect(await sources.verify(provider), isTrue);
+        if (recovers) {
+          expect(await play(), 'mornye:tidal-web');
+        } else {
+          await expectLater(
+            play(),
+            throwsA(
+              isA<SourceException>().having(
+                (error) => error.facts?.reasons,
+                'reasons',
+                contains(
+                  provider == 'amazon'
+                      ? 'rights-restricted'
+                      : 'request-auth-invalid',
+                ),
+              ),
+            ),
+          );
+        }
+        expect(calls, [
+          (provider, 'hyperstreamResolve'),
+          (provider, 'hyperstreamResolve'),
+          (provider, 'hyperstreamDownload'),
+          if (recovers) ...[
+            (provider, 'getTrack'),
+            ('tidal-web', 'checkAvailability'),
+            ('tidal-web', 'getTrack'),
+            ('tidal-web', 'hyperstreamResolve'),
+          ],
+        ]);
+      },
+    );
+  }
+
+  test('Grouped Qobuz quality fallback skips the failed original and verifies its known alternate', () async {
+    await sources.choose(quality: StreamingQuality.lossless);
+    const metadata = (title: 'Song', artist: 'Artist', durationMs: 120000);
+    const track = SourceReference(
+      sourceId: 'mornye:qobuz-web',
+      trackId: 'qobuz-recording',
+      isrc: 'USABC2412345',
+      catalogMetadata: metadata,
+      alternates: [
+        SourceReference(
+          sourceId: 'mornye:soundcloud',
+          trackId: 'soundcloud-recording',
+          isrc: 'USABC2412345',
+          catalogMetadata: metadata,
+        ),
+      ],
+    );
+    final calls = <(String, String)>[];
+    operation = (request) async {
+      if (request['op'] == 'pending') return null;
+      final id = request['id'] as String;
+      final method = request['method'] as String;
+      calls.add((id, method));
+      switch ((id, method)) {
+        case ('qobuz-web', 'hyperstreamResolve'):
+          return {
+            'success': false,
+            'error_message': 'All Qobuz download providers failed: HTTP 400',
+          };
+        case ('soundcloud', 'getTrack'):
+          expect(request['args'], ['soundcloud-recording']);
+          return {
+            ..._searchRecording,
+            'id': 'soundcloud-recording',
+            'isrc': 'USABC2412345',
+          };
+        case ('soundcloud', 'hyperstreamResolve'):
+          expect(request['args'].first, 'soundcloud-recording');
+          return {'url': 'https://media.example.test/audio'};
+      }
+      fail('Unexpected provider call: $id $method');
+    };
+    final resolved = await MornyeAcquisition(sources)
+        .resolve(track, Completer<void>().future);
+    expect(resolved['sourceId'], 'mornye:soundcloud');
+    expect(calls, [
+      ('qobuz-web', 'hyperstreamResolve'),
+      ('soundcloud', 'getTrack'),
+      ('soundcloud', 'hyperstreamResolve'),
+    ]);
+  });
+
+  for (final (primary, grouped, scout, recover, failure) in [
+    ('tidal-web', true, false, true, 'Provider call failed'),
+    ('soundcloud', true, false, true, 'Provider call failed'),
+    ('soundcloud', true, true, true, 'Provider call failed'),
+    ('tidal-web', false, false, false, 'Provider call failed'),
+    ('soundcloud', false, false, false, 'Provider call failed'),
+    ('tidal-web', true, false, false, 'HTTP 403 request_auth_invalid'),
+  ]) {
+    test('Tidal statusless recovery respects grouped identity ($primary grouped=$grouped scout=$scout $failure)', () async {
+      if (scout) await sources.choose(quality: StreamingQuality.lossless);
+      const metadata = (title: 'Song', artist: 'Artist', durationMs: 120000);
+      const code = 'USABC2412345';
+      final track = SourceReference(
+        sourceId: 'mornye:$primary',
+        trackId: '$primary-recording',
+        isrc: code,
+        catalogMetadata: metadata,
+        alternates: [
+          if (primary != 'tidal-web')
+            const SourceReference(
+              sourceId: 'mornye:tidal-web',
+              trackId: 'tidal-web-recording',
+              isrc: code,
+              catalogMetadata: metadata,
+            ),
+          if (grouped)
+            const SourceReference(
+              sourceId: 'mornye:ytmusic-spotiflac',
+              trackId: 'grouped-alternate',
+              isrc: code,
+              catalogMetadata: metadata,
+            ),
+        ],
+      );
+      final calls = <(String, String)>[];
+      operation = (request) async {
+        if (request['op'] == 'pending') return null;
+        final id = request['id'] as String;
+        final method = request['method'] as String;
+        calls.add((id, method));
+        switch ((id, method)) {
+          case ('soundcloud', 'hyperstreamResolve'):
+            return scout
+                ? {'url': 'https://media.example.test/original'}
+                : {'success': false, 'error_message': 'HTTP 404'};
+          case ('tidal-web', 'getTrack'):
+            return {..._searchRecording, 'isrc': code};
+          case ('tidal-web', 'hyperstreamResolve'):
+            return {'success': false, 'error_message': failure};
+          case ('ytmusic-spotiflac', 'getTrack'):
+            expect(request['args'], ['grouped-alternate']);
+            return {
+              ..._searchRecording,
+              'id': 'grouped-alternate',
+              'isrc': code,
+            };
+          case ('ytmusic-spotiflac', 'hyperstreamResolve'):
+            expect(request['args'].first, 'grouped-alternate');
+            return {'url': 'https://media.example.test/audio'};
+        }
+        fail('Unexpected provider call: $id $method');
+      };
+      final result = MornyeAcquisition(sources)
+          .resolve(track, Completer<void>().future);
+      if (recover) {
+        expect(
+          await result,
+          containsPair(
+            'sourceId',
+            scout ? 'mornye:soundcloud' : 'mornye:ytmusic-spotiflac',
+          ),
+        );
+      } else {
+        await expectLater(result, throwsA(isA<SourceException>()));
+      }
+      expect(calls, [
+        if (primary == 'soundcloud' && !scout)
+          ('soundcloud', 'hyperstreamResolve'),
+        if (scout) ('tidal-web', 'getTrack'),
+        ('tidal-web', 'hyperstreamResolve'),
+        if (scout) ('soundcloud', 'hyperstreamResolve'),
+        if (recover && !scout) ...[
+          ('ytmusic-spotiflac', 'getTrack'),
+          ('ytmusic-spotiflac', 'hyperstreamResolve'),
+        ],
+      ]);
+    });
+  }
+
+  test('A local quality timeout preserves a normal primary attempt', () async {
+    await sources.choose(quality: StreamingQuality.lossless);
+    const metadata = (title: 'Song', artist: 'Artist', durationMs: 120000);
+    const track = SourceReference(
+      sourceId: 'mornye:qobuz-web',
+      trackId: 'primary',
+      isrc: 'USABC2412345',
+      catalogMetadata: metadata,
+      alternates: [
+        SourceReference(
+          sourceId: 'mornye:soundcloud',
+          trackId: 'different-master',
+          isrc: 'USABC2412345',
+          catalogMetadata: metadata,
+        ),
+      ],
+    );
+    sources.extensions = sources.extensions
+        .where((extension) => ['qobuz-web', 'soundcloud'].contains(extension.id))
+        .toList();
+    final qualityProbe = Completer<Map<String, String>>();
+    var primaryResolves = 0;
+    operation = (request) async {
+      if (request['op'] == 'cancel') {
+        if (!qualityProbe.isCompleted) qualityProbe.complete({});
+        return null;
+      }
+      switch ((request['id'], request['method'])) {
+        case ('qobuz-web', 'hyperstreamResolve'):
+          if (++primaryResolves == 1) return qualityProbe.future;
+          return {'url': 'https://media.example.test/primary'};
+        case ('soundcloud', 'getTrack'):
+          return {'isrc': 'USABC2412346'};
+      }
+      fail('Unexpected provider call: $request');
+    };
+    final result = await MornyeAcquisition(
+      sources,
+      playbackBudget: const Duration(milliseconds: 900),
+    ).resolve(track, Completer<void>().future);
+    expect(result['sourceId'], track.sourceId);
+    expect(primaryResolves, 2);
+  });
 
   test('Spotify exhaustion tries enabled audio once and imports stay on the preference', () async {
     await sources.choose(audio: 'qobuz-web');

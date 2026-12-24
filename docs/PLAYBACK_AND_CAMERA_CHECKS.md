@@ -36,6 +36,28 @@ links, account information and song identifiers out of the report.
    a plausible recording choice or an explanation. Try Previous and Next
    while loading, during a failed attempt and after a choice is offered.
 
+## Follow-up checks for the 0.71.0 reports
+
+1. In All sources, search for *KENTENSHI – paranoia* and *siinamota – Young
+   Girl A*. Compare the source count with individual catalogs. Open the count
+   and select an entry. Check that the D'usse Jones collaboration and
+   differently titled versions or uploads remain separate. Repeat with an
+   entry missing its code and duration. Verify that a conflicting code or
+   duration keeps a second version visible.
+2. In a fixture, return a Qobuz availability 403, then a Tidal match and
+   an unclassified resolve failure. Check that another eligible provider
+   can play the Spotify queue entry. Exercise Qobuz's aggregate HTTP 400
+   with a preferred quality and confirm one rejected request per load.
+3. Complete verification, then simulate Amazon reporting an unavailable
+   recording or Deezer failing during preparation. Check for a verified
+   alternative. With no alternate, count provider operations and player
+   failures during native retries. Press Play and confirm a new attempt.
+   Verify that changing songs cancels old work and that verification,
+   rights restrictions and explicit stop requests are honored.
+4. Compare time to player readiness and first audible audio separately.
+   Capture a fresh report after a failed selection and inspect the method,
+   failure origin, match events and final player result.
+
 ## Camera
 
 1. Capture a short take from each of a remote Navidrome song, a prepared

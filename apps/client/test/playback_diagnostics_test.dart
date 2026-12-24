@@ -45,6 +45,26 @@ void main() {
     }
   });
 
+  test('cancelled searches stay distinct from provider failures', () {
+    final diagnostics = PlaybackDiagnostics();
+    for (final message in ['cancelled', 'cancelled HTTP 403', 'HTTP 429']) {
+      diagnostics.record(
+        stage: PlaybackStage.provider,
+        method: 'customSearch',
+        outcome: PlaybackOutcome.failed,
+        privateError: message,
+      );
+    }
+    final events = _events(diagnostics.report());
+    expect(events.map((event) => event['outcome']), [
+      'cancelled',
+      'failed',
+      'failed',
+    ]);
+    expect(events.first['reasons'], ['cancelled']);
+    expect(events.last['reasons'], ['rate-limited']);
+  });
+
   test('report bounds the session timeline and rejects unknown metadata', () {
     final diagnostics = PlaybackDiagnostics();
     for (var index = 0; index < 81; index++) {

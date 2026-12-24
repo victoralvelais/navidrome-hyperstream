@@ -246,21 +246,37 @@ class PlaybackDiagnostics {
     int? recording,
     int? matchedRecording,
     String? method,
-    AvailabilityFailureOrigin? availabilityFailureOrigin,
+    AvailabilityFailureOrigin? failureOrigin,
     Object? privateProviderFailures,
   }) {
     final source = sourceId == null || sourceId == 'navidrome'
         ? 'Navidrome'
         : musicSourceName(sourceId);
+    final failure =
+        facts ??
+        (privateError == null ? null : PlaybackFailureFacts.read(privateError));
+    // Replacing a query normally cancels its outstanding provider requests.
+    final cancelledSearch =
+        method == 'customSearch' &&
+        outcome == PlaybackOutcome.failed &&
+        failure != null &&
+        failure.httpStatuses.isEmpty &&
+        failure.reasons.length == 1 &&
+        failure.reasons.single == 'cancelled';
     _events.add({
       'event': ++_sequence,
       'time_utc': DateTime.now().toUtc().toIso8601String(),
       'source': source,
       'stage': stage.name,
-      'outcome': outcome.name,
+      'outcome': cancelledSearch
+          ? PlaybackOutcome.cancelled.name
+          : outcome.name,
       if (operation != null && operation > 0) 'operation': operation,
-      if (availabilityFailureOrigin != null)
-        'availability_failure_origin': availabilityFailureOrigin.name,
+      if (failureOrigin != null)
+        if (method == 'checkAvailability')
+          'availability_failure_origin': failureOrigin.name
+        else
+          'failure_origin': failureOrigin.name,
       if (recording != null && recording > 0) 'recording': recording,
       if (matchedRecording != null && matchedRecording > 0)
         'matched_recording': matchedRecording,
@@ -283,10 +299,7 @@ class PlaybackDiagnostics {
       'native_code': ?nativeCode,
       if (httpStatus != null && httpStatus >= 100 && httpStatus <= 599)
         'http_status': [httpStatus],
-      if (facts != null)
-        ...facts.toJson()
-      else if (privateError != null)
-        ...PlaybackFailureFacts.read(privateError).toJson(),
+      if (failure != null) ...failure.toJson(),
       if (privateProviderFailures is List && privateProviderFailures.isNotEmpty)
         'provider_failures': [
           for (final entry in privateProviderFailures.take(12).whereType<Map>())

@@ -182,6 +182,7 @@ class PlaybackService extends BaseAudioHandler {
   }
 
   bool _needsPlaybackReset = false;
+  (int, Object)? _reportedTerminalFailure;
   bool _resettingPlayback = false;
   Completer<Duration?>? _loadFailure;
   int? _sourceVerificationEpoch;
@@ -1790,15 +1791,6 @@ class PlaybackService extends BaseAudioHandler {
 
   void _reportFailure([Object? failure]) {
     if (_disposed || _resettingPlayback) return;
-    _cancelFade();
-    _needsPlaybackReset = true;
-    // Some native failures arrive on the error stream before (or without)
-    // completing the load call. Free the serialized queue so a retry can reach
-    // stop/reset; a late native result is observed but cannot resume this load.
-    final loadFailure = _loadFailure;
-    if (loadFailure != null && !loadFailure.isCompleted) {
-      loadFailure.completeError(StateError('Playback load failed'));
-    }
     _retrySnapshot ??= _snapshot();
     // A failed initial load has no listening tracks or native current index.
     // The intended queue still identifies the source whose resolver failed.
@@ -1811,6 +1803,29 @@ class PlaybackService extends BaseAudioHandler {
     final sourceFailure = failedTrack?.source == null
         ? null
         : _sourceFailure(failedTrack!.source!);
+    final needsVerification = sourceFailure is ProviderVerificationRequired;
+    final terminal =
+        needsVerification ||
+        sourceFailure?.retryable == false ||
+        sourceFailure?.facts?.retryable == false;
+    if (terminal && sourceFailure != null) {
+      final report = (
+        _revision,
+        sourceFailure is ProviderVerificationRequired
+            ? sourceFailure.providerId
+            : sourceFailure,
+      );
+      if (_reportedTerminalFailure == report) return;
+      _reportedTerminalFailure = report;
+    }
+    _cancelFade();
+    _needsPlaybackReset = true;
+    // Both the error stream and the load future can report the same failure.
+    // Release any stuck native load so the next attempt can stop and reset it.
+    final loadFailure = _loadFailure;
+    if (loadFailure != null && !loadFailure.isCompleted) {
+      loadFailure.completeError(StateError('Playback load failed'));
+    }
     diagnostics.record(
       stage: PlaybackStage.player,
       outcome: PlaybackOutcome.failed,
@@ -1826,7 +1841,6 @@ class PlaybackService extends BaseAudioHandler {
             ),
     );
     final sourceIssue = sourceFailure?.message;
-    final needsVerification = sourceFailure is ProviderVerificationRequired;
     final wantedPlayback = _playWhenReady || _reconnectWanted;
     final now = _timerClock();
     if (_healthyPlaybackSince != null &&
@@ -1837,11 +1851,8 @@ class PlaybackService extends BaseAudioHandler {
     // time used to renew the retry budget indefinitely for minute-long errors.
     _healthyPlaybackSince = null;
     _reconnectWanted =
-        (_reconnectWanted || _playWhenReady) &&
-        canRetryPlayback &&
-        !needsVerification &&
-        sourceFailure?.retryable != false;
-    if (sourceFailure?.retryable == false) _cancelReconnect(resetBudget: false);
+        (_reconnectWanted || _playWhenReady) && canRetryPlayback && !terminal;
+    if (terminal) _cancelReconnect(resetBudget: false);
     _playWhenReady = false;
     error.value =
         sourceIssue ??

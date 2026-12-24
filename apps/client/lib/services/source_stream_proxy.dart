@@ -30,10 +30,14 @@ class SourceStreamProxy {
   var _token = MornyeSources.nonce();
   final _tracks = <String, SourceReference>{};
   final _failures = <String, SourceException>{};
+  // Native clients can repeat a load with HEAD, GET or a new byte range.
+  // Keep terminal results on that URL only, even when media entries are evicted.
+  final _terminalFailures = <(String, String?)>{};
+  int _nextAttempt = 0;
   var _readyVersions = <String, int>{};
   int _readySequence = 0;
   SourceException? failureFor(SourceReference track) =>
-      _failures[track.identity];
+      _failures[_mediaKey(track)];
   var _media = <String, Future<SourceStreamMedia>>{};
   var _cameraSelections =
       <
@@ -71,6 +75,7 @@ class SourceStreamProxy {
       host: '127.0.0.1',
       port: _server!.port,
       pathSegments: [_token, id],
+      queryParameters: {'attempt': (++_nextAttempt).toString()},
     );
   }
 
@@ -252,6 +257,8 @@ class SourceStreamProxy {
     var client = _client()..connectionTimeout = const Duration(seconds: 30);
     clients.add(client);
     String? id;
+    String? attempt;
+    SourceException? upstreamFailure;
     SourceStreamMedia? usedMedia;
     SourceReference? activeTrack;
     final readyVersions = _readyVersions;
@@ -266,7 +273,8 @@ class SourceStreamProxy {
         !closed.isCompleted &&
         !servingAudio &&
         (activeTrack == null ||
-            readyVersions[activeTrack.identity] == readyVersionAtStart);
+            (id == _mediaKey(activeTrack) &&
+                readyVersions[id] == readyVersionAtStart));
     void recordSelection(Future<SourceStreamMedia>? entry) {
       final media = usedMedia;
       final key = id;
@@ -298,8 +306,10 @@ class SourceStreamProxy {
             media.audioStarted = true;
             pins[mediaId] = (session: session, prepared: media.file != null);
           }
-          _failures.remove(track.identity);
-          readyVersions[track.identity] = ++_readySequence;
+          if (mediaId != null) {
+            if (mediaId == _mediaKey(track)) _failures.remove(mediaId);
+            readyVersions[mediaId] = ++_readySequence;
+          }
           final sourceId =
               media.file?.sourceId ?? media.sourceId ?? track.sourceId;
           onMedia?.call(
@@ -369,8 +379,13 @@ class SourceStreamProxy {
         return;
       }
       activeTrack = track;
-      readyVersionAtStart = readyVersions[track.identity];
       id = _mediaKey(track);
+      readyVersionAtStart = readyVersions[id];
+      attempt = request.uri.queryParameters['attempt'];
+      if (_terminalFailures.contains((id, attempt))) {
+        request.response.statusCode = HttpStatus.badGateway;
+        return;
+      }
       if (!sources.has(track.sourceId.replaceFirst('mornye:', ''))) {
         throw const SourceException('Enable this provider in Music sources.');
       }
@@ -480,13 +495,14 @@ class SourceStreamProxy {
               if (closed.isCompleted) return;
               continue;
             }
-            throw SourceException(
+            upstreamFailure = SourceException(
               status == 404
                   ? 'This audio source could not provide this recording.'
                   : 'The audio source is unavailable. Try another source.',
               facts: facts,
               retryable: facts.retryable,
             );
+            throw upstreamFailure;
           }
         } on Object catch (error) {
           if (closed.isCompleted) return;
@@ -548,9 +564,28 @@ class SourceStreamProxy {
       }
       if (!closed.isCompleted) sources.issue.value = null;
     } on Object catch (error) {
-      // Do not keep a bad URL, missing prepared file or failed transport around
-      // for the next native retry. Successful cached seeks are unaffected.
-      if (currentFailure() && id != null && usedMedia != null) {
+      final mayReport = currentFailure();
+      final failure = error is SourceException
+          ? error
+          : const SourceException(
+              'Playback could not reach this music source. Try again.',
+            );
+      // Raw CDN failures may leave an expired URL. Candidate exhaustion and
+      // failed preparation have already resolved that candidate or chain.
+      final terminal =
+          !identical(error, upstreamFailure) &&
+          (!failure.retryable || failure.facts?.retryable == false);
+      final failureKey = id == null ? null : (id, attempt);
+      final alreadyReported =
+          failureKey != null && _terminalFailures.contains(failureKey);
+      if (mayReport && terminal && failureKey != null && !alreadyReported) {
+        _terminalFailures.add(failureKey);
+        if (_terminalFailures.length > 512) {
+          _terminalFailures.remove(_terminalFailures.first);
+        }
+      }
+      // Retire unusable media so a new playback attempt can acquire it afresh.
+      if (mayReport && !alreadyReported && id != null && usedMedia != null) {
         final cached = cache[id];
         if (cached != null) {
           unawaited(() async {
@@ -573,14 +608,9 @@ class SourceStreamProxy {
       // Once valid audio is flowing, do not turn that into a resolver failure
       // or discard a successfully prepared file. Genuine playback failures
       // still reach the player's error stream and trigger a fresh session.
-      if (currentFailure()) {
-        final failure = error is SourceException
-            ? error
-            : const SourceException(
-                'Playback could not reach this music source. Try again.',
-              );
-        if (activeTrack != null) {
-          _failures[activeTrack.identity] = failure;
+      if (mayReport && !alreadyReported) {
+        if (id != null) {
+          _failures[id] = failure;
           if (_failures.length > 512) _failures.remove(_failures.keys.first);
         }
         sources.diagnostics.record(
@@ -830,6 +860,7 @@ class SourceStreamProxy {
     _clients = {};
     _tracks.clear();
     _failures.clear();
+    _terminalFailures.clear();
     _readyVersions = {};
     _token = MornyeSources.nonce();
     return (
