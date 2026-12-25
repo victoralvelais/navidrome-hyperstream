@@ -37,8 +37,128 @@ const librarySong = Track(
   duration: Duration(minutes: 3),
 );
 
+class _LoopbackHttpOverrides extends HttpOverrides {}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  for (final invalidate in ['none', 'reset', 'disabled']) {
+    test(
+      'playback verification keeps its own requester ($invalidate)',
+      () async {
+        final directory = await Directory.systemTemp.createTemp(
+          'hyperstream-playback-verification-',
+        );
+        final settings = <String, String>{};
+        final extensions = MornyeSources(
+          directory: () async => directory,
+          read: (key) async => settings[key],
+          write: (key, value) async {
+            settings[key] = value;
+          },
+          native: (request) async {
+            final id = request['id'];
+            return switch (request['op']) {
+              'list' => [
+                for (final id in ['tidal-web', 'qobuz-web'])
+                  {
+                    'id': id,
+                    'display_name': id,
+                    'version': '1.0.0',
+                    'download_url': 'https://example.test/provider.sflx',
+                    'sha256': '0' * 64,
+                    'audio': true,
+                    'installed': true,
+                    'enabled': true,
+                  },
+              ],
+              'pending' => {
+                'verification_owner': 'qobuz-web',
+                'auth_url': 'https://example.test/verify',
+                'callback_url': 'mornye://session-grant?state=synthetic',
+              },
+              'call' => {'needs_verification': true, 'session_preflight': true},
+              'verify' => {'authenticated': id == 'tidal-web'},
+              'ffmpeg_poll' => [],
+              _ => null,
+            };
+          },
+        );
+        final sources = MusicSources(
+          extensions: extensions,
+          read: () async => null,
+        );
+        addTearDown(() async {
+          sources.dispose();
+          extensions.dispose();
+          await directory.delete(recursive: true);
+        });
+        await sources.restore();
+        final track = externalSong.source!;
+        final response = await HttpOverrides.runWithHttpOverrides(
+          () => http.get(sources.streamUri(track)),
+          _LoopbackHttpOverrides(),
+        );
+        expect(response.statusCode, 502);
+        expect(extensions.verification.value, 'tidal-web');
+
+        await expectLater(
+          extensions.execute({
+            'op': 'call',
+            'id': 'qobuz-web',
+            'method': 'customSearch',
+            'args': ['Synthetic'],
+          }),
+          throwsA(isA<ProviderVerificationRequired>()),
+        );
+        expect(extensions.verification.value, 'qobuz-web');
+        expect(sources.needsPlaybackVerification(track), isTrue);
+
+        final prompted = <String>[];
+        final otherPrompt = Completer<void>();
+        final playbackPrompt = Completer<void>();
+        final otherResult = Completer<bool>();
+        final playbackResult = Completer<void>();
+        extensions.presentVerification = (id) async {
+          prompted.add(id);
+          if (id == 'qobuz-web') {
+            otherPrompt.complete();
+            return otherResult.future;
+          }
+          playbackPrompt.complete();
+          await playbackResult.future;
+          return extensions.verify(id);
+        };
+        final other = extensions.requestVerification('qobuz-web');
+        await otherPrompt.future;
+        const unrelatedTrack = SourceReference(
+          sourceId: 'mornye:tidal-web',
+          trackId: 'unrelated',
+        );
+        expect(await sources.verifyPlayback(unrelatedTrack), isFalse);
+        final playback = sources.verifyPlayback(track);
+        expect(prompted, ['qobuz-web']);
+        otherResult.complete(true);
+        expect(await other, isTrue);
+        await playbackPrompt.future;
+        expect(prompted, ['qobuz-web', 'tidal-web']);
+
+        if (invalidate == 'reset') {
+          await sources.resetPlayback();
+        } else if (invalidate == 'disabled') {
+          extensions.extensions = extensions.extensions
+              .where((extension) => extension.id != 'tidal-web')
+              .toList();
+        }
+        playbackResult.complete();
+        expect(await playback, invalidate == 'none');
+        expect(sources.needsPlaybackVerification(track), isFalse);
+        expect(await sources.verifyPlayback(track), isFalse);
+        expect(prompted, ['qobuz-web', 'tidal-web']);
+      },
+    );
+  }
+
   PlaybackService stalledPlayback(
     WidgetTester tester,
     NavidromeClient client,

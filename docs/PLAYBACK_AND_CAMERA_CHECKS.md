@@ -7,17 +7,26 @@ links, account information and song identifiers out of the report.
 
 ## Playback
 
-1. Upgrade a 0.70.2 installation with several providers installed, including
-   Tidal 1.2.14. Try an offline launch, then go online and check for updates
-   in Music sources. Verify all installed versions, enabled states, settings
-   and the Spotify preference. Test a corrupt archive and a provider that
-   fails to load in a fixture. Confirm the previous version still works
-   after restart and the failure is visible. Uninstalled sources must stay
-   uninstalled.
-2. Install Amazon Music and Deezer separately. Verify each as prompted.
-   Search for a known song, open a public album link and play a full
-   recording that the provider makes available. Check the provider label
-   in Now Playing and seek forward. Record startup time to audible music.
+1. Upgrade from 0.71.1 with installed sources, including a disabled plugin.
+   Launch offline, go online and check Music sources. Confirm Amazon Music
+   2.3.26, Deezer 1.3.15, Tidal 1.2.25 and Qobuz 1.2.33 where installed.
+   Verify settings, enabled state and preferred source survive a restart.
+   Uninstalled sources stay uninstalled. Test a minor and a patch update,
+   a major upgrade requiring review, a newer required runtime and a corrupt
+   package. Confirm failed activation leaves a usable prior version.
+2. Check an upgrade and a fresh installation on separate test devices.
+   The upgrade should retain each existing provider session and may show
+   individual prompts. On a fresh installation, start a request that needs
+   verification. Cancel the prompt, retry and complete it. Confirm the
+   request resumes once. Try the other three providers on the same device
+   and endpoint. Confirm a linked device proceeds immediately when allowed
+   and that a separate challenge goes to its owner.
+   Reject expired or mismatched callbacks. Restart and check again. Play
+   an authorized test recording through Qobuz and Tidal. For Amazon Music
+   and Deezer, check catalog results, playback and import through a verified
+   match on an enabled audio source. Check the label, time to audio and seek.
+   Confirm clear feedback when no eligible audio source is enabled.
+
 3. Play the previously failing Spotify playlist. In a test fixture, return
    HTTP 429 from Qobuz at checkAvailability. The same queue row should
    remain selected while another provider tries that recording. Start
@@ -48,7 +57,7 @@ links, account information and song identifiers out of the report.
    an unclassified resolve failure. Check that another eligible provider
    can play the Spotify queue entry. Exercise Qobuz's aggregate HTTP 400
    with a preferred quality and confirm one rejected request per load.
-3. Complete verification, then simulate Amazon reporting an unavailable
+3. For legacy plugins, simulate Amazon reporting an unavailable
    recording or Deezer failing during preparation. Check for a verified
    alternative. With no alternate, count provider operations and player
    failures during native retries. Press Play and confirm a new attempt.

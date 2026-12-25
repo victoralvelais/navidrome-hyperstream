@@ -1,23 +1,40 @@
 # Mornye host adapter
 
 Hyperstream embeds Mornye's Rust extension runtime at
-[`45df9860661e9c4e731ef26a60c44b2b5d8cf125`](https://github.com/mornyeapp/Mornye/tree/45df9860661e9c4e731ef26a60c44b2b5d8cf125),
-whose compatibility version is 5.3.1. This is independent of Hyperstream's app
-version. Runtime feature and minimum-version checks remain enabled.
+[`fc3503a`](https://github.com/mornyeapp/Mornye/tree/fc3503a6bb840b60b73df3234f2052652e5660f4)
+from [Mornye 5.6.0](https://github.com/mornyeapp/Mornye/releases/tag/v5.6.0).
+The runtime version is independent of Hyperstream's app version. Keep the
+native and Dart runtime versions aligned with the pinned dependency.
 
-The upstream JavaScript packages are pinned in `assets/catalog.json` to the
-[Mornye-Extension registry at `4065e4e`](https://github.com/mornyeapp/Mornye-Extension/blob/4065e4e5449dc3ab5d58020047db2a43780e2a34/registry-unified.json).
-The pins are Spotify Web 1.10.9, Amazon Music 2.3.24, Tidal 1.2.23, Qobuz 1.2.31,
-YouTube Music 2.4.10, SoundCloud 1.0.16, and Deezer 1.3.13. Installation checks
-the archive SHA-256, manifest identity, and runtime compatibility.
-`rust/src/adapter.js` adds streaming and download entry points at load time.
-Recheck those contracts when updating the pins.
+The JavaScript packages in `assets/catalog.json` come from the
+[Mornye-Extension registry at 8070d64](https://github.com/mornyeapp/Mornye-Extension/blob/8070d641823881d863079b107b4b21914ec2c723/registry-unified.json).
+The pins are Spotify Web 1.10.9, Amazon Music 2.3.26, Tidal 1.2.25, Qobuz 1.2.33,
+YouTube Music 2.4.10, SoundCloud 1.0.16 and Deezer 1.3.15. All seven can
+advance automatically to compatible stable releases within the reviewed major.
+Installation checks the archive SHA-256, manifest identity, runtime version
+and required features. `rust/src/adapter.js` adds methods at load time for
+providers that use the original direct loader.
+
+For shared device verification, Mornye must recognize the original package,
+manifest and script. The host saves the checked archive with each generation
+and installs it unmodified through Mornye's
+[Backend](https://github.com/mornyeapp/Mornye/blob/fc3503a6bb840b60b73df3234f2052652e5660f4/rust_backend/crates/extensions/src/backend.rs).
+It restores active packages on startup. In line with
+[Mornye storage initialization](https://github.com/mornyeapp/Mornye/blob/fc3503a6bb840b60b73df3234f2052652e5660f4/lib/services/extension_storage_service.dart),
+only fresh installations with a new key confirmed in secure storage opt in
+to shared device identity. Preserve existing signed sessions and quota
+identities across upgrades and rollbacks. Never infer fresh status from a
+missing session or reset an identity to enable sharing.
+
+The manager owns the provider
+runtimes and signed sessions. The host calls registered methods through
+`rust/src/managed_providers.rs` and keeps prepared contexts inside native code.
 
 Spotify's manifest allows `itunes.apple.com` for its new podcast metadata
 fallback. SoundCloud adds artist albums. Six packages, including Spotify, expose an
 explicit/clean edition preference for equivalent search results. Spotify's
 registry minimum is 4.3.0 and its manifest minimum is 4.2.3. Both run under the
-embedded compatibility version 5.3.1.
+embedded compatibility version 5.6.0.
 
 HyperStream also ships its own Bandcamp extension for the fan-collection
 Subsonic API. Its source is in `extensions/bandcamp`. Run
@@ -56,12 +73,15 @@ imports. Imports use the downloaded audio for MP3 conversion.
 The YouTube package does not declare the signed-session verification used by
 Tidal/Qobuz; its optional token settings remain in Configure.
 
-Amazon Music and Deezer expose their upstream catalog search and recording
-matches. Their signed-session flow runs before matching and audio access. Audio
-uses each extension's staged downloader for unprotected media authorized by its
-resolver. A protected or unavailable recording can fall through to another
-source when resolving Spotify playback. Results depend on each provider's
-catalog, availability, and session.
+The new Amazon Music and Deezer packages provide search and recording
+metadata. Their registered download methods cannot confirm clear audio
+before transfer. The host reports them as catalog sources so playback
+and imports can match the recording on an enabled audio source. The
+pinned Qobuz and Tidal packages support private preparation through the
+manager. Its internal fallback is disabled so HyperStream can verify
+each alternative. A new shared package can install automatically even
+when only its catalog is supported. Confirm that its audio path accepts
+only authorized, unprotected media before enabling direct preparation.
 
 The catalog lists the earlier shipped pins in each provider's
 `previous_versions`, including Tidal 1.2.14 and 1.2.19. Earlier installations
@@ -74,11 +94,13 @@ grants cover a single private staging directory, never an SMB share. Hyperstream
 provides the FFmpegKit command pump, native player and final MP3/SMB delivery.
 Provider manifests and their callback protocol stay unchanged. Hyperstream's
 scoped authentication browser captures the pending callback scheme without
-registering Mornye's scheme globally. Playback and acquisition preflight signed
-sessions before invoking the JavaScript adapter. A pending callback state must
-belong to the requesting provider. Manual paste accepts the gateway's bare
-`grant=...` fallback only against that provider's unexpired native challenge;
-an explicit callback state must match. Verification values are never logged.
+registering Mornye's scheme globally. The manager can report that a
+device is already verified. Otherwise it identifies the owner of the
+pending browser challenge. HyperStream validates the callback scheme,
+owner and live state and asks the owner to finish verification. A bare
+`grant=...` can be pasted against the live challenge. The original
+requester must confirm authentication before the app resumes. Never log
+verification values.
 
 The runtime's Cargo workspace patches concern Android and Windows UNC paths.
 This adapter currently targets iOS/Windows and gives the runtime only local app

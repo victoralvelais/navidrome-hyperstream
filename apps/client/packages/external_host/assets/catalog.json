@@ -3,7 +3,7 @@
     "id": "spotify-web",
     "display_name": "Spotify Web",
     "version": "1.10.9",
-    "download_url": "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/4065e4e5449dc3ab5d58020047db2a43780e2a34/extensions/spotify-web.sflx",
+    "download_url": "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/8070d641823881d863079b107b4b21914ec2c723/extensions/spotify-web.sflx",
     "sha256": "ba3ee09a3cb8cf5093c25195d4dc87f08f3f532fc8e9ea64aa5fa2e8ea51b1cb",
     "previous_versions": [
       "1.10.6"
@@ -13,10 +13,11 @@
   {
     "id": "qobuz-web",
     "display_name": "Qobuz",
-    "version": "1.2.31",
-    "download_url": "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/4065e4e5449dc3ab5d58020047db2a43780e2a34/extensions/qobuz-web.sflx",
-    "sha256": "bec6e822c45194a4bf6d13d19992156416866078b94588be9cde2c2dad01bded",
+    "version": "1.2.33",
+    "download_url": "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/8070d641823881d863079b107b4b21914ec2c723/extensions/qobuz-web.sflx",
+    "sha256": "c2ffd236d1789f8f053fbf1a0a3cc6f8dc517ed223b2ec1be37ccffc7d44da0d",
     "previous_versions": [
+      "1.2.31",
       "1.2.27"
     ],
     "audio": true
@@ -24,10 +25,11 @@
   {
     "id": "tidal-web",
     "display_name": "Tidal",
-    "version": "1.2.23",
-    "download_url": "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/4065e4e5449dc3ab5d58020047db2a43780e2a34/extensions/tidal-web.sflx",
-    "sha256": "9980e78e9e02407083b650769a30f37fbb54bb971408610314591c646d54ce8c",
+    "version": "1.2.25",
+    "download_url": "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/8070d641823881d863079b107b4b21914ec2c723/extensions/tidal-web.sflx",
+    "sha256": "0a9159566186a76c13e0bdc6a53bb1ba990ff3b366e40b2f48ed8295d840a414",
     "previous_versions": [
+      "1.2.23",
       "1.2.19",
       "1.2.14"
     ],
@@ -37,7 +39,7 @@
     "id": "soundcloud",
     "display_name": "SoundCloud",
     "version": "1.0.16",
-    "download_url": "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/4065e4e5449dc3ab5d58020047db2a43780e2a34/extensions/soundcloud.sflx",
+    "download_url": "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/8070d641823881d863079b107b4b21914ec2c723/extensions/soundcloud.sflx",
     "sha256": "b4e1b3743732d397eb75783ff9cc5db0da7b90c6e6d5dcd9ee475272a16c8cb2",
     "previous_versions": [
       "1.0.15"
@@ -49,7 +51,7 @@
     "id": "ytmusic-spotiflac",
     "display_name": "YouTube Music",
     "version": "2.4.10",
-    "download_url": "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/4065e4e5449dc3ab5d58020047db2a43780e2a34/extensions/ytmusic-spotiflac.sflx",
+    "download_url": "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/8070d641823881d863079b107b4b21914ec2c723/extensions/ytmusic-spotiflac.sflx",
     "sha256": "ca696d6be93ce7b3f245bc3458ae7914bd1a5b62f5faf50ff8529728e43d5094",
     "previous_versions": [
       "2.4.7"
@@ -67,23 +69,25 @@
   {
     "id": "amazon",
     "display_name": "Amazon Music",
-    "version": "2.3.24",
-    "download_url": "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/4065e4e5449dc3ab5d58020047db2a43780e2a34/extensions/amzn.sflx",
-    "sha256": "8735bb2dcdeb12d17a0fabf28f8143e4d86f0330a546fce2d2d2b73289a1f643",
+    "version": "2.3.26",
+    "download_url": "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/8070d641823881d863079b107b4b21914ec2c723/extensions/amzn.sflx",
+    "sha256": "0ca5cfe13b2cd36f92c2dba9b8ddb99c13c2fd5c34c227ed4beaed69389765c3",
     "previous_versions": [
+      "2.3.24",
       "2.3.21"
     ],
-    "audio": true
+    "audio": false
   },
   {
     "id": "deezer",
     "display_name": "Deezer",
-    "version": "1.3.13",
-    "download_url": "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/4065e4e5449dc3ab5d58020047db2a43780e2a34/extensions/deezer.sflx",
-    "sha256": "9bc9e7d33088b9a0292c8a455dea8603c74ef072424cf4cc3938c272d2a47498",
+    "version": "1.3.15",
+    "download_url": "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/8070d641823881d863079b107b4b21914ec2c723/extensions/deezer.sflx",
+    "sha256": "f0d41d0ce182f60053b22a1ff919133455c79d73d800a469790a7f67e9ab6c2a",
     "previous_versions": [
+      "1.3.13",
       "1.3.12"
     ],
-    "audio": true
+    "audio": false
   }
 ]

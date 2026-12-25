@@ -43,6 +43,12 @@ const _searchRecording = {
   'duration_ms': 120000,
 };
 
+Map<String, String> _pendingVerification(String id) => {
+  'extension_id': id,
+  'auth_url': 'https://example.test/verify?secret=hidden',
+  'callback_url': 'mornye://session-grant?state=synthetic-$id',
+};
+
 void main() {
   test('mixed search distinguishes songs, albums, playlists and artists', () {
     final results = MornyeProvider.parseSearch('tidal-web', [
@@ -131,6 +137,124 @@ void main() {
     sources.dispose();
     await root.delete(recursive: true);
   });
+
+  for (final catalog in ['amazon', 'deezer', 'qobuz-web', 'tidal-web']) {
+    test(
+      '$catalog catalog-only playback and imports use an exact audio match',
+      () async {
+        sources.extensions = [
+          MornyeExtension(extension(catalog, audio: false)),
+          MornyeExtension(extension('first-audio')),
+          MornyeExtension(extension('matched-audio')),
+          MornyeExtension({...extension('disabled-audio'), 'enabled': false}),
+        ];
+        await sources.choose(audio: 'first-audio');
+        final reference = SourceReference(
+          sourceId: 'mornye:$catalog',
+          trackId: 'original',
+          catalogMetadata: (
+            title: 'Song',
+            artist: 'Artist',
+            durationMs: 120000,
+          ),
+        );
+        final matchedFrom = <String>[];
+        final acquiredFrom = <String>[];
+        operation = (request) async {
+          final id = request['id'] as String;
+          final args = request['args'] as List;
+          switch (request['method']) {
+            case 'checkAvailability':
+              expect(args, [
+                'USABC2412345',
+                'Song',
+                'Artist',
+                {'duration_ms': 120000},
+              ]);
+              matchedFrom.add(id);
+              return {'available': true, 'track_id': '$id-match'};
+            case 'getTrack':
+              expect(args, [id == catalog ? 'original' : '$id-match']);
+              return {
+                'id': args.first,
+                'name': id == 'first-audio' ? 'Song (Live)' : 'Song',
+                'artists': 'Artist',
+                'duration_ms': 120000,
+                'isrc': 'USABC2412345',
+              };
+            case 'hyperstreamResolve':
+              expect(args.first, 'matched-audio-match');
+              acquiredFrom.add(id);
+              return {'url': 'https://media.example.test/matched'};
+            case 'hyperstreamDownload':
+              expect(args.first, 'matched-audio-match');
+              acquiredFrom.add(id);
+              final path = args[2] as String;
+              await File(path).writeAsBytes([1, 2, 3]);
+              return {'success': true, 'file_path': path};
+          }
+          fail('Unexpected provider operation: ${request['method']}');
+        };
+        final acquisition = MornyeAcquisition(sources);
+        final abort = Completer<void>().future;
+        expect(
+          await acquisition.resolve(reference, abort),
+          containsPair('sourceId', 'mornye:matched-audio'),
+        );
+        final download = await acquisition.download(reference, abort);
+        try {
+          expect(download.sourceId, 'mornye:matched-audio');
+          expect(await download.file.readAsBytes(), [1, 2, 3]);
+        } finally {
+          await download.dispose();
+        }
+        expect(matchedFrom, [
+          'first-audio',
+          'matched-audio',
+          'first-audio',
+          'matched-audio',
+        ]);
+        expect(acquiredFrom, ['matched-audio', 'matched-audio']);
+      },
+    );
+  }
+
+  test(
+    'catalog-only recovery stops for verification on the audio source',
+    () async {
+      sources.extensions = [
+        MornyeExtension(extension('amazon', audio: false)),
+        MornyeExtension(extension('tidal-web')),
+        MornyeExtension(extension('qobuz-web')),
+      ];
+      await sources.choose(audio: 'tidal-web');
+      operation = (request) async {
+        expect(request['id'], 'tidal-web');
+        if (request['op'] == 'pending') {
+          return _pendingVerification('tidal-web');
+        }
+        expect(request['method'], 'checkAvailability');
+        return {'needs_verification': true, 'session_preflight': true};
+      };
+      const reference = SourceReference(
+        sourceId: 'mornye:amazon',
+        trackId: 'original',
+        isrc: 'USABC2412345',
+        catalogMetadata: (title: 'Song', artist: 'Artist', durationMs: 120000),
+      );
+      final acquisition = MornyeAcquisition(sources);
+      final abort = Completer<void>().future;
+      final verification = throwsA(
+        isA<ProviderVerificationRequired>().having(
+          (e) => e.providerId,
+          'providerId',
+          'tidal-web',
+        ),
+      );
+      await expectLater(acquisition.resolve(reference, abort), verification);
+      await expectLater(acquisition.download(reference, abort), verification);
+    },
+  );
 
   test(
     'album response supplies the compilation artist for its tracks',
@@ -1150,12 +1274,12 @@ void main() {
           final id = request['id'] as String;
           if (request['op'] == 'pending') {
             return !verified
-                ? {'auth_url': 'https://example.test/verify'}
+                ? _pendingVerification(request['id'] as String)
                 : null;
           }
           if (request['op'] == 'verify') {
             verified = true;
-            return null;
+            return {'authenticated': true};
           }
           final method = request['method'] as String;
           calls.add((id, method));
@@ -2007,7 +2131,7 @@ void main() {
         operation = (request) async {
           if (request['op'] == 'pending') {
             return needsVerification
-                ? {'auth_url': 'https://example.test/verify'}
+                ? _pendingVerification(request['id'] as String)
                 : null;
           }
           if (request['method'] == 'getTrack') return _spotifyMetadata;
@@ -2207,7 +2331,7 @@ void main() {
   test('verification failure surfaces a provider action without leaking native URLs', () async {
     operation = (r) async {
       if (r['op'] == 'pending') {
-        return {'auth_url': 'https://example.test/verify?secret=hidden'};
+        return _pendingVerification(r['id'] as String);
       }
       throw const MornyeHostException(
         'Error at https://example.test/?secret=hidden',
@@ -2250,6 +2374,7 @@ void main() {
       final started = Completer<String>();
       operation = (r) async {
         if (r['op'] == 'cancel') {
+          expect(r['id'], 'tidal-web');
           cancelled.complete();
           return null;
         }

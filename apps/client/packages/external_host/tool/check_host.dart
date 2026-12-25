@@ -15,13 +15,13 @@ Future<void> main() async {
   final catalog = await callMornye({'op': 'list'}) as List;
   const providers = {
     'spotify-web': '1.10.9',
-    'qobuz-web': '1.2.31',
-    'tidal-web': '1.2.23',
+    'qobuz-web': '1.2.33',
+    'tidal-web': '1.2.25',
     'soundcloud': '1.0.16',
     'ytmusic-spotiflac': '2.4.10',
     'bandcamp': '1.0.0',
-    'amazon': '2.3.24',
-    'deezer': '1.3.13',
+    'amazon': '2.3.26',
+    'deezer': '1.3.15',
   };
   if (catalog.length != providers.length ||
       catalog.any(

@@ -8,11 +8,11 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REVISION = '45df9860661e9c4e731ef26a60c44b2b5d8cf125'
+REVISION = 'fc3503a6bb840b60b73df3234f2052652e5660f4'
 
 
-def generate():
-    metadata = json.loads((ROOT / '.tools/external-cargo-metadata.json').read_text(encoding='utf-8-sig'))
+def generate(metadata_path: Path = ROOT / '.tools/external-cargo-metadata.json'):
+    metadata = json.loads(metadata_path.read_text(encoding='utf-8-sig'))
     parts = [
         'Hyperstream native music extension runtime\n'
         'Includes Mornye core, network, providers and extensions (LGPL-3.0-only).\n'

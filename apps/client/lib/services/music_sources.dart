@@ -58,6 +58,7 @@ class MusicSources extends ChangeNotifier {
   SourceStreamProxy? _proxy;
   final playbackInfo = ValueNotifier<Map<String, SourcePlaybackInfo>>({});
   bool _playbackInitialized = false;
+  int _playbackEpoch = 0;
   bool get hasProviders => enabled || extensions?.enabled.isNotEmpty == true;
   String? get selectedProvider =>
       extensions?.selected ??
@@ -220,6 +221,7 @@ class MusicSources extends ChangeNotifier {
 
   @override
   void dispose() {
+    _playbackEpoch++;
     extensions?.removeListener(notifyListeners);
     _proxy?.close();
     playbackInfo.dispose();
@@ -236,6 +238,7 @@ class MusicSources extends ChangeNotifier {
   }
 
   Future<void> resetPlayback() async {
+    _playbackEpoch++;
     extensions?.issue.value = null;
     if (_playbackInitialized) await _proxy!.restart();
   }
@@ -254,17 +257,37 @@ class MusicSources extends ChangeNotifier {
   SourceException? playbackFailure(SourceReference track) =>
       _proxy?.failureFor(track);
 
-  bool needsPlaybackVerification(SourceReference track) {
-    if (!track.sourceId.startsWith('mornye:') || extensions == null) {
-      return false;
-    }
+  bool needsPlaybackVerification(SourceReference track) =>
+      _playbackVerificationFailure(track) != null;
+
+  ProviderVerificationRequired? _playbackVerificationFailure(
+    SourceReference track,
+  ) {
     final failure = playbackFailure(track);
     return failure is ProviderVerificationRequired &&
-        extensions!.verification.value == failure.providerId;
+            _canVerifyPlayback(track, failure.providerId)
+        ? failure
+        : null;
   }
 
+  bool _canVerifyPlayback(SourceReference track, String providerId) =>
+      track.sourceId.startsWith('mornye:') &&
+      extensions?.has(track.sourceId.substring('mornye:'.length)) == true &&
+      extensions?.has(providerId) == true;
+
   Future<bool> verifyPlayback(SourceReference track) async {
-    if (!needsPlaybackVerification(track)) return false;
-    return extensions!.requestVerification(extensions!.verification.value!);
+    final failure = _playbackVerificationFailure(track);
+    if (failure == null) return false;
+    final epoch = _playbackEpoch;
+    final verified = await extensions!.requestVerification(failure.providerId);
+    if (!verified ||
+        epoch != _playbackEpoch ||
+        !_canVerifyPlayback(track, failure.providerId)) {
+      return false;
+    }
+    // Successful verification advances the source revision and can retire the
+    // original failure. A new failure within the current revision owns retry.
+    final currentFailure = playbackFailure(track);
+    return currentFailure == null || identical(currentFailure, failure);
   }
 }

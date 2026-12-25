@@ -11,7 +11,7 @@ name = "hyperstream_external"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-mornye-extensions = { git = "https://github.com/mornyeapp/Mornye", rev = "45df9860661e9c4e731ef26a60c44b2b5d8cf125" }
+mornye-extensions = { git = "https://github.com/mornyeapp/Mornye", rev = "fc3503a6bb840b60b73df3234f2052652e5660f4" }
 serde_json = "1.0"
 sha2 = "0.11"
 tempfile = "3.27"

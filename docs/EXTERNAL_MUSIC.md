@@ -178,12 +178,21 @@ audio provider; success there does not guarantee that every direct result works.
 
 Install either source in **Home > Music sources** and complete verification
 if requested. Search all sources or hold **Online** to search one catalog.
-These extensions prepare audio privately before playback. A successful
-`hyperstreamResolve` can mean the file still needs preparation. Check
-`hyperstreamDownload` and the player outcome to see how far it got. Startup
-time depends on the recording size and connection. Only permitted, unprotected full audio
-can play through this integration. A catalog hit alone does not confirm
-playability. The default gateway is shared with Tidal and Qobuz.
+Amazon Music 2.3.26 and Deezer 1.3.15 supply catalog results. For playback
+and imports, enable another audio source. HyperStream looks for the same
+recording on that source. An unavailable match or a different edition may
+require a choice. These versions cannot confirm unprotected audio before
+a direct transfer. Earlier installed versions retain their original
+capabilities until upgraded.
+
+Qobuz 1.2.33 and Tidal 1.2.25 can prepare audio in private temporary storage.
+A successful resolve means preparation can begin. Check the download and
+player outcomes to confirm playback. All four packages support shared device
+verification on a new installation with a new secure key. A second source
+can reuse device verification when the gateway permits. Upgrading keeps
+your existing provider identities. You can still receive a separate
+prompt for each provider. Complete any prompt that appears to resume
+the original action.
 
 ### Bandcamp
 
@@ -297,8 +306,8 @@ retain prepared audio. A pending verification for one service does not block
 unrelated sources. Recovery remains bounded and cannot make an unavailable
 recording or rejected provider session playable.
 
-If Qobuz exhausts its audio routes with HTTP 400, Amazon reports an
-unavailable recording during preparation, or Deezer returns an unclassified
+If Qobuz exhausts its audio routes with HTTP 400, an older Amazon plugin reports an
+unavailable recording during preparation, or an older Deezer plugin returns an unclassified
 preparation error without an HTTP status, HyperStream can check for another
 copy. It can request missing catalog details once, within two seconds and the
 remaining playback budget. A confirmed ID and compatible metadata let it
@@ -311,27 +320,32 @@ check timing out leaves the full playback attempt available.
 ### Plugin updates
 
 The [reviewed catalog](../apps/client/packages/external_host/assets/catalog.json)
-includes Spotify Web 1.10.9, Tidal Web 1.2.23, Qobuz Web 1.2.31, YouTube Music
-2.4.10, SoundCloud 1.0.16, Amazon Music 2.3.24 and Deezer 1.3.13. Bandcamp
-1.0.0 ships as a local asset.
+includes Spotify Web 1.10.9, Tidal Web 1.2.25, Qobuz Web 1.2.33, YouTube Music
+2.4.10, SoundCloud 1.0.16, Amazon Music 2.3.26 and Deezer 1.3.15. Bandcamp
+1.0.0 ships as a local asset and updates with the app.
 
-HyperStream checks installed providers at startup and every 12 hours while
-running. Use **Home > Music sources > Check for updates** for a manual check.
-Each provider keeps its enabled state, settings and preferences. Installing
-a new source remains an explicit choice.
+HyperStream checks installed remote providers at startup and hourly while
+running. Installing a source also triggers a check for that provider. Use
+**Home > Music sources > Check for updates** to check immediately. Installation
+remains opt-in. Updates keep enabled state, settings and preferred sources.
 
-HyperStream checks the official registry and verifies the package checksum,
-identity and compatibility before activation. Automatic upstream updates
-stay within the reviewed major and minor version. Amazon and Deezer rely
-on specific provider functions to reject protected media. They update to
-the reviewed catalog versions and require compatibility review before a newer
-package can be activated. A rejected download leaves the installed package
-in place. If an activated package fails its integrity or runtime checks on
-load, the host tries the previous working version and avoids reinstalling the
-failed version. A temporary outage or an unavailable recording is handled
-through playback fallback.
+The app automatically installs stable minor and patch releases in each
+provider's reviewed major version, including Amazon Music and Deezer. Only
+a new major version in the official registry awaits compatibility review.
+If a plugin requires a newer embedded Mornye runtime, Music sources shows
+the required version. That update needs a HyperStream build with a compatible
+runtime. The four shared verification providers use Mornye's package
+manager to preserve the original archive identity. See the
+[native package notes](../apps/client/packages/external_host/UPSTREAM.md).
 
-The native host is pinned to Mornye 5.3.1's runtime and retains its feature gates,
+The host verifies the package checksum, identity, runtime requirements
+and the provider functions used by the adapter before activation. A rejected
+package leaves the installed version in place. If an activated package fails
+its integrity or runtime checks on load, the host tries the previous working
+version and avoids reinstalling the failed version. A temporary outage or
+an unavailable recording is handled through playback fallback.
+
+The native host is pinned to Mornye 5.6.0's runtime and retains its feature gates,
 network permissions, encrypted extension storage, signed sessions, cancellation
 and temporary file grants. Hyperstream's app version remains independent.
 

@@ -572,6 +572,42 @@ class MornyeAcquisition {
         'Enable this song’s source in Music sources.',
       );
     }
+    if (_requiresAlternateAudio(catalog)) {
+      final providers = _audioProviders().where((id) => id != 'bandcamp');
+      if (providers.isEmpty) {
+        throw const SourceException(
+          'Choose a download source in Music sources.',
+        );
+      }
+      final (original, metadata) = await _catalogRecording(
+        track,
+        catalog,
+        abort,
+      );
+      SourceException? last;
+      for (final id in providers) {
+        try {
+          final recording = await _matchAudio(
+            track,
+            original,
+            id,
+            abort,
+            verifyMetadata: metadata,
+          );
+          return (id, recording);
+        } on SourceException catch (error) {
+          if (error is ProviderVerificationRequired ||
+              error.skipFallback ||
+              error.failureOrigin ==
+                  AvailabilityFailureOrigin.sessionPreflight ||
+              error.facts?.allowsRecordingFallback != true) {
+            rethrow;
+          }
+          last = error;
+        }
+      }
+      throw last!;
+    }
     if (catalog != 'spotify-web') return (catalog, track.trackId);
     final audio = sources.audioProvider;
     if (audio == null || !sources.has(audio)) {
@@ -582,6 +618,81 @@ class MornyeAcquisition {
     }
     final original = await _original(track, abort);
     return (audio, await _matchAudio(track, original, audio, abort));
+  }
+
+  bool _requiresAlternateAudio(String id) =>
+      _signedGatewayAudio.contains(id) &&
+      sources.enabled.any((item) => item.id == id && !item.audio);
+
+  List<String> _audioProviders() {
+    final enabled = sources.enabled
+        .where((item) => item.audio)
+        .map((item) => item.id);
+    final preferred = sources.audioProvider;
+    return {
+      if (preferred != null && enabled.contains(preferred)) preferred,
+      ...enabled,
+    }.toList();
+  }
+
+  Future<(Map, CatalogMetadata)> _catalogRecording(
+    SourceReference track,
+    String catalog,
+    Future<void> abort,
+  ) async {
+    final queued = track.catalogMetadata;
+    var metadata = queued;
+    final queuedCode = recordingCode(track.isrc);
+    var code = queuedCode;
+    if (code == null || !sameCatalogRecording(metadata, metadata)) {
+      final detail = await sources.execute({
+        'op': 'call',
+        'id': catalog,
+        'method': 'getTrack',
+        'args': [track.trackId],
+      }, abort: abort);
+      if (detail is Map &&
+          detail['id']?.toString() == track.trackId &&
+          detail['available'] != false &&
+          detail['is_playable'] != false) {
+        final actual = _providerRecordingMetadata(detail);
+        final detailCode = recordingCode(detail['isrc']);
+        final expected = queued == null
+            ? actual
+            : (
+                title: queued.title,
+                artist: queued.artist,
+                durationMs: queued.durationMs > 0
+                    ? queued.durationMs
+                    : actual.durationMs,
+              );
+        if (sameCatalogRecording(expected, actual) &&
+            (queuedCode == null ||
+                detailCode == null ||
+                detailCode == queuedCode)) {
+          code = detailCode ?? queuedCode;
+          metadata = expected;
+        }
+      }
+    }
+    if (code == null ||
+        metadata == null ||
+        !sameCatalogRecording(metadata, metadata)) {
+      throw const SourceException(
+        'The same recording could not be verified on another source.',
+        retryable: false,
+        facts: PlaybackFailureFacts.insufficientRecordingMetadata(),
+      );
+    }
+    return (
+      {
+        'isrc': code,
+        'name': metadata.title,
+        'artists': metadata.artist,
+        'duration_ms': metadata.durationMs,
+      },
+      metadata,
+    );
   }
 
   Future<Map> _original(SourceReference track, Future<void> abort) async {
@@ -951,6 +1062,7 @@ class MornyePlaybackSession {
   bool _checkedRemembered = false;
   bool _checkedQuality = false;
   bool get _canSeekQuality =>
+      !_catalogOnly &&
       _sources.streamingQuality != StreamingQuality.auto &&
       (_isSpotify || _catalog == 'soundcloud' || _track.alternates.isNotEmpty);
   final _tried = <String>{};
@@ -985,6 +1097,7 @@ class MornyePlaybackSession {
   }
 
   bool get _isSpotify => _catalog == 'spotify-web';
+  bool get _catalogOnly => _acquisition._requiresAlternateAudio(_catalog);
   CatalogMetadata? _recoveryMetadata;
   bool get _canEnrichDirectIdentity {
     final metadata = _track.catalogMetadata;
@@ -1006,6 +1119,7 @@ class MornyePlaybackSession {
 
   bool get canFallback =>
       _isSpotify ||
+      _catalogOnly ||
       _directIsrc != null ||
       _canEnrichDirectIdentity ||
       _track.alternates.isNotEmpty ||
@@ -1057,8 +1171,9 @@ class MornyePlaybackSession {
       );
     }
 
-    final known = _knownRecordings;
-    final providers = _providers ??= _isSpotify
+    // A catalog-only reference must match through the enabled audio provider.
+    final known = _catalogOnly ? const <String, String>{} : _knownRecordings;
+    final providers = _providers ??= _isSpotify || _catalogOnly
         ? _audioProviders()
         : [
             _catalog,
@@ -1088,7 +1203,19 @@ class MornyePlaybackSession {
         );
       }
     }
-    if (!_isSpotify && _directIsrc != null) {
+    if (_catalogOnly && _metadata == null) {
+      final (original, metadata) = await _run(
+        remainingBudget,
+        (operation) => _acquisition._catalogRecording(
+          _track,
+          _catalog,
+          operation.abort.future,
+        ),
+      );
+      _metadata = original;
+      _recoveryMetadata = metadata;
+    }
+    if (!_isSpotify && !_catalogOnly && _directIsrc != null) {
       final metadata = _track.catalogMetadata;
       _metadata ??= {
         'isrc': _directIsrc,
@@ -1319,6 +1446,7 @@ class MornyePlaybackSession {
       }
       final preferOriginal =
           !_isSpotify &&
+          !_catalogOnly &&
           !_tried.contains(_catalog) &&
           (known.isEmpty || _isEligible(_catalog));
       final remaining = providers.where(
@@ -1352,7 +1480,9 @@ class MornyePlaybackSession {
       try {
         return await _useCandidate(
           id,
-          id == _catalog && !_isSpotify ? _track.trackId : known[id],
+          id == _catalog && !_isSpotify && !_catalogOnly
+              ? _track.trackId
+              : known[id],
           limit,
           use,
         );
@@ -1472,6 +1602,7 @@ class MornyePlaybackSession {
 
   bool _canRecoverGroupedTidal(String id, SourceException error) =>
       !_isSpotify &&
+      !_catalogOnly &&
       error is _PlaybackProviderFailure &&
       error.kind == _PlaybackProviderFailureKind.tidalResolve &&
       (id == _catalog ||
@@ -1614,7 +1745,9 @@ class MornyePlaybackSession {
   /// A range request for an already playing stream must stay on the same file.
   Future<T> refresh<T>(UseMornyePlayback<T> use) async {
     final winner = _winner;
-    if (winner == null || !_sources.has(winner.$1)) {
+    if (winner == null ||
+        !_sources.has(winner.$1) ||
+        _acquisition._requiresAlternateAudio(winner.$1)) {
       throw const SourceException(
         'The playing audio source is no longer available.',
       );
@@ -1639,7 +1772,9 @@ class MornyePlaybackSession {
     try {
       final value = await _run(limit, (op) async {
         final verifyAlternate =
-            _directRecovery && id != _catalog && _winner != (id, matched);
+            (_directRecovery || _catalogOnly) &&
+            id != _catalog &&
+            _winner != (id, matched);
         final metadata = _recoveryMetadata;
         recording = matched != null && !verifyAlternate
             ? matched
@@ -1686,19 +1821,11 @@ class MornyePlaybackSession {
     }
   }
 
-  List<String> _audioProviders() {
-    final enabled = _sources.enabled
-        .where((item) => item.audio)
-        .map((item) => item.id);
-    final preferred = _sources.audioProvider;
-    return {
-      if (preferred != null && enabled.contains(preferred)) preferred,
-      ...enabled,
-    }.toList();
-  }
+  List<String> _audioProviders() => _acquisition._audioProviders();
 
   bool _isEligible(String id) =>
       _sources.has(id) &&
+      !_acquisition._requiresAlternateAudio(id) &&
       !_blockedProviders.contains(id) &&
       !_cooldowns.contains(id);
 
@@ -1734,7 +1861,9 @@ class MornyePlaybackSession {
     if (_needsIdentityRecovery(id, error)) return true;
     if (!canFallback) return false;
     if (error is _PlaybackProviderFailure &&
-        (_isSpotify || (id != _catalog && _directIsrc != null))) {
+        (_isSpotify ||
+            _catalogOnly ||
+            (id != _catalog && _directIsrc != null))) {
       return true;
     }
     final facts = error.facts;

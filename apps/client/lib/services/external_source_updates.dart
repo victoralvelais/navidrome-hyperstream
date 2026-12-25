@@ -2,6 +2,16 @@ part of 'external_sources.dart';
 
 const _upstream =
     'https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/main';
+const _hostVersion = '5.6.0';
+const _unsupportedSharedDevice = 'unsupported_shared_device_verification';
+
+bool _requiresSharedDevice(Object failure) =>
+    failure is MornyeHostException &&
+    failure.detail == _unsupportedSharedDevice;
+
+String _sharedDeviceStatus(String version) =>
+    'Version $version requires shared device verification with an unsupported configuration.';
+
 const _packages = {
   'spotify-web': 'spotify-web',
   'qobuz-web': 'qobuz-web',
@@ -48,9 +58,20 @@ class _RegistryRelease {
   final Uri url;
 }
 
+bool _hasUpstreamRegistry(MornyeExtension extension) {
+  final file = _packages[extension.id];
+  final path = extension.url.pathSegments;
+  return file != null &&
+      path.length == 5 &&
+      RegExp(r'^[0-9a-f]{40}$').hasMatch(path[2]) &&
+      extension.url.toString() ==
+          'https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/${path[2]}/extensions/$file.sflx';
+}
+
 Future<void> _checkInstalledUpdates(
   MornyeSources sources, {
   required bool refreshCatalog,
+  Set<String>? onlyProviders,
 }) async {
   if (sources._disposed) return;
   if (refreshCatalog) {
@@ -70,8 +91,14 @@ Future<void> _checkInstalledUpdates(
   }
   if (sources._disposed) return;
   final installed = sources.extensions
-      .where((e) => e.installed && _packages.containsKey(e.id))
+      .where(
+        (e) =>
+            e.installed &&
+            _packages.containsKey(e.id) &&
+            (onlyProviders == null || onlyProviders.contains(e.id)),
+      )
       .toList();
+  sources._newlyInstalled.removeAll(installed.map((e) => e.id));
   if (installed.isEmpty) return;
   final failed = <String>{};
   final status = sources._setUpdateStatus;
@@ -88,20 +115,19 @@ Future<void> _checkInstalledUpdates(
         if (sources._disposed) return;
         await sources.refresh();
       }
-    } on Object {
+    } on Object catch (failure) {
       failed.add(e.id);
-      status(e.id, 'Update failed · retry available');
+      status(
+        e.id,
+        _requiresSharedDevice(failure)
+            ? _sharedDeviceStatus(e.pinnedVersion)
+            : 'Update failed · retry available',
+      );
     }
   }
   if (sources._disposed) return;
   // Only entries pinned from the supported upstream repository have a registry.
-  final registryProviders = installed.where((e) {
-    final path = e.url.pathSegments;
-    return path.length == 5 &&
-        RegExp(r'^[0-9a-f]{40}$').hasMatch(path[2]) &&
-        e.url.toString() ==
-            'https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/${path[2]}/extensions/${_packages[e.id]}.sflx';
-  }).toList();
+  final registryProviders = installed.where(_hasUpstreamRegistry).toList();
   if (registryProviders.isEmpty) return;
   List entries;
   try {
@@ -127,11 +153,11 @@ Future<void> _checkInstalledUpdates(
   }
   for (final e in registryProviders) {
     if (sources._disposed) return;
-    if (failed.contains(e.id)) continue;
     final current = sources.extensions
         .where((item) => item.id == e.id && item.installed)
         .firstOrNull;
     if (current == null) continue;
+    String? attemptedVersion;
     try {
       final entry = entries.whereType<Map>().singleWhere(
         (r) => r['id'] == e.id,
@@ -140,30 +166,44 @@ Future<void> _checkInstalledUpdates(
       final compared = _compareRelease(release.version, current.version);
       final pinned = _parts(e.pinnedVersion),
           candidate = _parts(release.version);
+      String? blocked;
       if (release.version == current.rolledBackFrom) {
-        status(e.id, 'Previous version restored · awaiting another release');
+        blocked = 'Previous version restored · awaiting another release';
       } else if (compared <= 0) {
-        status(
-          e.id,
-          compared == 0
-              ? 'Up to date'
-              : 'Installed version is newer than registry',
-        );
-      } else if (_compareRelease(release.version, e.pinnedVersion) <= 0 ||
-          candidate[0] != pinned[0] ||
-          candidate[1] != pinned[1] ||
-          _compareRelease(release.minimum, '5.3.1') > 0 ||
-          {'amazon', 'deezer'}.contains(e.id)) {
-        status(e.id, 'Version ${release.version} awaits compatibility review');
-      } else {
-        status(e.id, 'Updating to ${release.version}…');
-        await sources._installVerifiedPackage(current, release: release);
-        if (sources._disposed) return;
-        await sources.refresh();
-        status(e.id, 'Updated to ${release.version}');
+        blocked = compared == 0
+            ? 'Up to date'
+            : 'Installed version is newer than registry';
+      } else if (_compareRelease(release.version, e.pinnedVersion) <= 0) {
+        blocked = 'Registry version is at or below the bundled version';
+      } else if (candidate[0] > pinned[0]) {
+        blocked = 'Version ${release.version} awaits compatibility review';
+      } else if (candidate[0] != _parts(current.version)[0]) {
+        blocked =
+            'Install bundled version ${e.pinnedVersion} to receive updates';
+      } else if (_compareRelease(release.minimum, _hostVersion) > 0) {
+        blocked =
+            'Version ${release.version} requires Mornye ${release.minimum} or later';
       }
-    } on Object {
-      status(e.id, 'Update check or installation failed · retry available');
+      if (blocked != null) {
+        if (!failed.contains(e.id)) status(e.id, blocked);
+        continue;
+      }
+      if (sources._unsupportedPackages.contains((e.id, release.digest))) {
+        status(e.id, _sharedDeviceStatus(release.version));
+        continue;
+      }
+      attemptedVersion = release.version;
+      status(e.id, 'Updating to ${release.version}…');
+      await sources._installVerifiedPackage(current, release: release);
+      if (sources._disposed) return;
+      await sources.refresh();
+      status(e.id, 'Updated to ${release.version}');
+    } on Object catch (failure) {
+      if (attemptedVersion != null && _requiresSharedDevice(failure)) {
+        status(e.id, _sharedDeviceStatus(attemptedVersion));
+      } else if (attemptedVersion != null || !failed.contains(e.id)) {
+        status(e.id, 'Update check or installation failed · retry available');
+      }
     }
   }
 }

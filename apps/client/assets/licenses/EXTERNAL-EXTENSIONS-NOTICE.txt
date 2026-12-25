@@ -5,21 +5,21 @@ This product includes software developed by zarzet.
 SPDX-License-Identifier: LGPL-3.0-only
 
 HyperStream supports separately installed, unmodified Mornye JavaScript packages.
-The reviewed versions for this build are Spotify Web 1.10.9, Qobuz Web 1.2.31,
-Tidal Web 1.2.23, YouTube Music 2.4.10, SoundCloud 1.0.16, Amazon Music 2.3.24
-and Deezer 1.3.13. Music sources shows each installed version.
+The reviewed versions for this build are Spotify Web 1.10.9, Qobuz Web 1.2.33,
+Tidal Web 1.2.25, YouTube Music 2.4.10, SoundCloud 1.0.16, Amazon Music 2.3.26
+and Deezer 1.3.15. Music sources shows each installed version.
 
 Corresponding source packages (including LICENSE, COPYING and NOTICE):
-https://github.com/mornyeapp/Mornye-Extension/tree/4065e4e5449dc3ab5d58020047db2a43780e2a34/extensions
+https://github.com/mornyeapp/Mornye-Extension/tree/8070d641823881d863079b107b4b21914ec2c723/extensions
 
-Sources and history for subsequent upstream patches:
+Sources and history for subsequent upstream updates:
 https://github.com/mornyeapp/Mornye-Extension/tree/main/sources
 
 Pinned archive URLs and checksums:
 apps/client/packages/external_host/assets/catalog.json
 
-Hyperstream's open-source loading adapter adds streaming entry points and
-collection/availability handling without modifying installed source archives:
+Hyperstream uses Mornye's manager for shared verification and an open-source
+adapter for other providers. Installed source archives remain unchanged.
 https://github.com/victoralvelais/navidrome-hyperstream/tree/main/apps/client/packages/external_host
 
 The full LGPL v3 and GPL v3 texts accompany this notice in the app's

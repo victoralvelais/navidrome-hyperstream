@@ -1,5 +1,9 @@
+#[path = "managed_providers.rs"]
+mod managed_providers;
+use mornye_extensions::backend::Backend;
 use mornye_extensions::environment::ExtensionEnvironment;
 use mornye_extensions::ffmpeg::CommandResult;
+use mornye_extensions::manifest::ExtensionManifest;
 use mornye_extensions::package::ExtensionPackage;
 use mornye_extensions::{ExtensionRuntime, RuntimeLimits};
 use serde_json::{Value, json};
@@ -10,9 +14,16 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+const MORNYE_VERSION: &str = "5.6.0";
+
 type Slot = Arc<Mutex<Option<Arc<ExtensionRuntime>>>>;
 pub struct Host {
     environment: ExtensionEnvironment,
+    managed: Backend,
+
+    grant_lock: Mutex<()>,
+    startup_errors: HashMap<String, String>,
+    _managed_sources: tempfile::TempDir,
     packages: PathBuf,
     downloads: PathBuf,
     runtimes: Mutex<HashMap<String, Slot>>,
@@ -21,6 +32,49 @@ pub struct Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_callback_rejects_different_owner_and_replaced_challenge() {
+        let current = mornye_extensions::auth::PendingAuthRequest {
+            extension_id: "amazon".into(),
+            state: "original".into(),
+            created_at: 0,
+            auth_url: "https://example.test/authorize".into(),
+            callback_url: "app://callback?state=original".into(),
+        };
+        let pending = json!({"verification_owner":"amazon","callback_url":current.callback_url});
+        assert!(grant_matches(&pending, "amazon", "original", &current));
+        assert!(!grant_matches(&pending, "deezer", "original", &current));
+        assert!(!grant_matches(&pending, "amazon", "replaced", &current));
+        let stale =
+            json!({"verification_owner":"amazon","callback_url":"app://callback?state=stale"});
+        assert!(!grant_matches(&stale, "amazon", "original", &current));
+    }
+    #[test]
+    fn legacy_session_handoff_moves_once_and_preserves_conflicts() {
+        let (root, host) = fixture();
+        let dir = host.directory("tidal-web").unwrap();
+        let file = dir.join("manifest.json");
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        manifest["permissions"]["network"] = json!(["api.zarz.moe"]);
+        manifest["signedSession"] = json!({"namespace":"zarz-v2","platform":"extension","appVersion":"tidal-web@1.2.5","baseUrl":"https://api.zarz.moe/v2","sharedDeviceVerification":true});
+        fs::write(file, manifest.to_string()).unwrap();
+        let name = host.session_path("tidal-web", &dir).unwrap().unwrap();
+        let direct = root.path().join("data/signed_sessions").join(&name);
+        let managed = root.path().join("managed-data/signed_sessions").join(name);
+        fs::create_dir_all(direct.parent().unwrap()).unwrap();
+        fs::write(&direct, b"synthetic opaque fixture").unwrap();
+        host.handoff_session("tidal-web", &dir, true).unwrap();
+        host.handoff_session("tidal-web", &dir, true).unwrap();
+        assert!(!direct.exists());
+        assert_eq!(fs::read(&managed).unwrap(), b"synthetic opaque fixture");
+        fs::write(&direct, b"conflicting fixture").unwrap();
+        assert!(host.handoff_session("tidal-web", &dir, false).is_err());
+        assert_eq!(fs::read(&direct).unwrap(), b"conflicting fixture");
+        fs::remove_file(&direct).unwrap();
+        host.handoff_session("tidal-web", &dir, false).unwrap();
+        assert_eq!(fs::read(direct).unwrap(), b"synthetic opaque fixture");
+        assert!(!managed.exists());
+    }
     fn fixture() -> (tempfile::TempDir, Host) {
         let root = tempfile::tempdir().unwrap();
         let host = Host::new(
@@ -51,6 +105,10 @@ mod tests {
     }
     fn call(method: &str, args: Value, id: &str) -> Value {
         json!({"op":"call","id":"tidal-web","method":method,"args":args,"request_id":id})
+    }
+    fn next_minor(provider: &Value) -> String {
+        let [major, minor, _] = triplet(provider["version"].as_str().unwrap()).unwrap();
+        format!("{major}.{}.0", minor + 1)
     }
 
     #[test]
@@ -516,7 +574,7 @@ mod tests {
     }
     #[test]
     fn tidal_keeps_old_package_until_verified_upgrade_is_activated() {
-        let (_root, host) = fixture();
+        let (root, host) = fixture();
         let old = host.packages.join("tidal-web-1.2.14");
         let current = host.directory("tidal-web").unwrap();
         fs::rename(&current, &old).unwrap();
@@ -530,7 +588,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let version = || {
+        let version = |host: &Host| {
             host.call(&json!({"op":"list"}))
                 .unwrap()
                 .as_array()
@@ -540,7 +598,7 @@ mod tests {
                 .unwrap()["installed_version"]
                 .clone()
         };
-        assert_eq!(version(), "1.2.14");
+        assert_eq!(version(&host), "1.2.14");
         assert_eq!(
             host.call(&call("getTrack", json!(["old"]), "old")).unwrap()["id"],
             "old"
@@ -549,26 +607,75 @@ mod tests {
             .unwrap();
         host.call(&json!({"op":"enable","id":"tidal-web","enabled":false}))
             .unwrap();
+        let pinned = entry("tidal-web").unwrap();
+        let candidate = next_minor(&pinned);
+        let request = |candidate: &str| {
+            json!({"op":"install","id":"tidal-web","path":manifest_path,
+                "update":{"version":candidate,"sha256":""}})
+        };
+        assert!(
+            host.call(&request(&candidate))
+                .unwrap_err()
+                .contains("checksum")
+        );
         let staging = tempfile::tempdir_in(&host.packages).unwrap();
-        fs::write(staging.path().join("manifest.json"), &manifest).unwrap();
+        let staged_manifest = staging.path().join("manifest.json");
+        let mut manifest: Value = serde_json::from_str(&manifest).unwrap();
+        manifest["version"] = json!(candidate);
+        fs::write(&staged_manifest, manifest.to_string()).unwrap();
         fs::write(staging.path().join("index.js"), "invalid syntax !!!").unwrap();
         let registration = host.slot("tidal-web");
         let mut slot = registration.lock().unwrap();
-        let expected = entry("tidal-web").unwrap();
+        let expected = json!({"version":candidate});
         assert!(
             host.activate_package("tidal-web", &expected, staging.path(), &mut slot)
                 .is_err()
         );
-        assert_eq!(version(), "1.2.14");
+        assert_eq!(version(&host), "1.2.14");
         fs::write(
             staging.path().join("index.js"),
             "function fetchDownloadInfo() {} function inferOutputExtension() {} registerExtension({download:function(){},getTrack: id => ({id, name:'Updated'})});",
         )
         .unwrap();
+        let previous = host.state(&pinned).unwrap();
+        for (session, shared) in [
+            ("signedSession", "sharedDeviceVerification"),
+            ("SignedSession", "SharedDeviceVerification"),
+        ] {
+            manifest[session] = json!({
+                "namespace":"tidal-fixture",
+                "baseUrl":"https://example.test",
+                "platform":"extension",
+                shared:true
+            });
+            fs::write(&staged_manifest, manifest.to_string()).unwrap();
+            assert_eq!(
+                host.activate_package("tidal-web", &expected, staging.path(), &mut slot)
+                    .unwrap_err(),
+                "unsupported_shared_device_verification"
+            );
+            assert_eq!(host.state(&pinned).unwrap(), previous);
+            manifest.as_object_mut().unwrap().remove(session);
+        }
+        fs::write(&staged_manifest, manifest.to_string()).unwrap();
         host.activate_package("tidal-web", &expected, staging.path(), &mut slot)
             .unwrap();
         drop(slot);
-        assert_eq!(version(), expected["version"]);
+        drop(host);
+        let host = Host::new(
+            &json!({"root":root.path(),"key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}),
+        )
+        .unwrap();
+        assert_eq!(version(&host), candidate);
+        let [major, minor, patch] = triplet(pinned["version"].as_str().unwrap()).unwrap();
+        let older = format!("{major}.{minor}.{}", patch + 1);
+        let next_major = format!("{}.0.0", major + 1);
+        for rejected in [&older, &candidate, &next_major] {
+            assert_eq!(
+                host.call(&request(rejected)).unwrap_err(),
+                "Unsupported provider update"
+            );
+        }
         assert!(!host.enabled("tidal-web").unwrap());
         assert!(old.join("index.js").is_file());
         assert_eq!(
@@ -614,20 +721,19 @@ mod tests {
                 "flac",
             ),
         ] {
+            let provider = entry(id).unwrap();
+            let version = next_minor(&provider);
             let dir = host.directory(id).unwrap();
             fs::create_dir_all(&dir).unwrap();
-            fs::write(
-                dir.join("manifest.json"),
-                json!({
-                    "name":id, "version":entry(id).unwrap()["version"], "displayName":"Test source",
-                    "description":"Synthetic test provider", "author":"Hyperstream tests",
-                    "type":["metadata_provider","download_provider"], "minAppVersion":"5.3.0",
-                    "permissions":{"file":true}
-                })
-                .to_string(),
-            )
-            .unwrap();
-            fs::write(dir.join("index.js"), format!(r#"
+            let mut manifest = json!({
+                "name":id, "version":provider["version"], "displayName":"Test source",
+                "description":"Synthetic test provider", "author":"Hyperstream tests",
+                "type":["metadata_provider","download_provider"], "minAppVersion":"5.3.0",
+                "permissions":{"file":true}
+            });
+            fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+            let source = format!(
+                r#"
                 {script}
                 registerExtension({{
                     customSearch: query => [{{id:'clear', name:query}}],
@@ -639,9 +745,45 @@ mod tests {
                         return result.success ? {{success:true, file_path:path}} : result;
                     }}
                 }});
-            "#)).unwrap();
+            "#
+            );
+            fs::write(dir.join("index.js"), &source).unwrap();
             host.call(&json!({"op":"enable","id":id,"enabled":true}))
                 .unwrap();
+            let previous = host.state(&provider).unwrap()["active"].clone();
+            let staging = tempfile::tempdir_in(&host.packages).unwrap();
+            let manifest_path = staging.path().join("manifest.json");
+            let source_path = staging.path().join("index.js");
+            let expected = json!({"version":version});
+            let registration = host.slot(id);
+            let mut slot = registration.lock().unwrap();
+            manifest["version"] = json!(version);
+            manifest["minAppVersion"] = json!("5.6.1");
+            fs::write(&manifest_path, manifest.to_string()).unwrap();
+            fs::write(&source_path, &source).unwrap();
+            assert!(
+                host.activate_package(id, &expected, staging.path(), &mut slot)
+                    .unwrap_err()
+                    .contains("requires app 5.6.1")
+            );
+            manifest["minAppVersion"] = json!(MORNYE_VERSION);
+            fs::write(&manifest_path, manifest.to_string()).unwrap();
+            fs::write(
+                &source_path,
+                "registerExtension({getTrack: () => ({}), download: () => ({})});",
+            )
+            .unwrap();
+            assert!(
+                host.activate_package(id, &expected, staging.path(), &mut slot)
+                    .unwrap_err()
+                    .contains("Incompatible provider contract")
+            );
+            assert_eq!(host.state(&provider).unwrap()["active"], previous);
+            fs::write(&source_path, &source).unwrap();
+            host.activate_package(id, &expected, staging.path(), &mut slot)
+                .unwrap();
+            assert_eq!(host.state(&provider).unwrap()["active"]["version"], version);
+            drop(slot);
             let call = |method: &str, args: Value| {
                 host.call(&json!({"op":"call","id":id,"method":method,"args":args,
                     "request_id":"metadata-fixture"}))
@@ -726,20 +868,37 @@ mod tests {
         assert_eq!(after["rolled_back_from"], "1.2.999");
     }
     #[test]
-    fn strictly_newer_patches_only_for_supported_adapters() {
-        assert!(patch_allowed("tidal-web", "1.2.9", "1.2.10"));
+    fn strictly_newer_same_major_releases_only_for_supported_adapters() {
+        for id in [
+            "spotify-web",
+            "tidal-web",
+            "soundcloud",
+            "qobuz-web",
+            "ytmusic-spotiflac",
+            "amazon",
+            "deezer",
+        ] {
+            assert!(update_allowed(id, "1.2.9", "1.2.10"));
+            assert!(update_allowed(id, "1.2.9", "1.3.0"));
+            assert!(update_allowed(id, "1.9.99", "1.10.0"));
+        }
         for bad in [
             "1.2.9",
             "1.2.8",
-            "1.3.0",
+            "1.1.99",
+            "2.0.0",
             "1.2.010",
             "1.2.10-beta",
+            "1.2.10+build",
+            "1.2.1000000000",
+            "1.2.10.0",
+            "1.2.10\n",
             "../1.2.10",
         ] {
-            assert!(!patch_allowed("tidal-web", "1.2.9", bad));
+            assert!(!update_allowed("tidal-web", "1.2.9", bad));
         }
-        for id in ["amazon", "deezer", "bandcamp", "unknown"] {
-            assert!(!patch_allowed(id, "1.2.9", "1.2.10"));
+        for id in ["bandcamp", "unknown"] {
+            assert!(!update_allowed(id, "1.2.9", "1.3.0"));
         }
     }
     #[test]
@@ -751,6 +910,13 @@ mod tests {
             host.call(&json!({"op":"install","id":"qobuz-web","path":bad}))
                 .unwrap_err()
                 .contains("checksum")
+        );
+        let update = next_minor(&entry("qobuz-web").unwrap());
+        assert_eq!(
+            host.call(&json!({"op":"install","id":"qobuz-web","path":bad,
+                "update":{"version":update,"sha256":""}}))
+                .unwrap_err(),
+            "Unsupported provider update"
         );
         assert!(
             host.call(&json!({"op":"enable","id":"../outside","enabled":true}))
@@ -872,6 +1038,9 @@ fn triplet(s: &str) -> Option<[u32; 3]> {
     let mut result = [0; 3];
     for value in &mut result {
         let part = parts.next()?;
+        if part.len() > 9 {
+            return None;
+        }
         *value = part.parse().ok()?;
         if part != value.to_string() {
             return None;
@@ -879,12 +1048,43 @@ fn triplet(s: &str) -> Option<[u32; 3]> {
     }
     parts.next().is_none().then_some(result)
 }
-fn patch_allowed(id: &str, base: &str, candidate: &str) -> bool {
+fn newer_same_major(base: &str, candidate: &str) -> bool {
+    match (triplet(base), triplet(candidate)) {
+        (Some(base), Some(candidate)) => base[0] == candidate[0] && candidate > base,
+        _ => false,
+    }
+}
+fn update_allowed(id: &str, base: &str, candidate: &str) -> bool {
     matches!(
         id,
-        "spotify-web" | "tidal-web" | "soundcloud" | "qobuz-web" | "ytmusic-spotiflac"
-    ) && matches!((triplet(base),triplet(candidate)),(Some([a,b,c]),Some([x,y,z])) if a==x && b==y && z>c)
+        "spotify-web"
+            | "tidal-web"
+            | "soundcloud"
+            | "qobuz-web"
+            | "ytmusic-spotiflac"
+            | "amazon"
+            | "deezer"
+    ) && newer_same_major(base, candidate)
 }
+fn archive_hash(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn grant_matches(
+    pending: &Value,
+    owner: &str,
+    state: &str,
+    current: &mornye_extensions::auth::PendingAuthRequest,
+) -> bool {
+    pending["verification_owner"] == owner
+        && current.extension_id == owner
+        && state == current.state
+        && pending["callback_url"] == current.callback_url
+}
+
 fn execution_digest(dir: &Path) -> Result<String, String> {
     let mut digest = Sha256::new();
     for name in ["manifest.json", "index.js"] {
@@ -941,28 +1141,319 @@ impl Host {
         let downloads = root.join("downloads");
         fs::create_dir_all(&packages).map_err(err)?;
         fs::create_dir_all(&downloads).map_err(err)?;
+        // Compatibility version of the embedded runtime, separate from the app
+        // version. Required-feature gates remain active.
+        let environment =
+            ExtensionEnvironment::new(&root.join("data"), text(request, "key")?, MORNYE_VERSION)
+                .map_err(err)?;
+        // The backend owns the VMs, original package identity and shared grants.
+        // Rehydrate from the durable activation record to recover interrupted upgrades.
+        let sources = tempfile::Builder::new()
+            .prefix("install-")
+            .tempdir_in(&downloads)
+            .map_err(err)?;
+        let managed = Backend::new(
+            sources.path(),
+            &root.join("managed-data"),
+            text(request, "key")?,
+            MORNYE_VERSION,
+            RuntimeLimits::default(),
+        )
+        .map_err(err)?;
         // Only this host owns these per-attempt directories. A cold start has
         // no live transfers; remove leftovers from a previous interrupted run.
         for item in fs::read_dir(&downloads).map_err(err)? {
             let item = item.map_err(err)?;
             let name = item.file_name().to_string_lossy().into_owned();
-            if item.file_type().map_err(err)?.is_dir()
+            if item.path() != sources.path()
+                && item.file_type().map_err(err)?.is_dir()
                 && (name.starts_with("audio-") || name.starts_with("install-"))
             {
                 fs::remove_dir_all(item.path()).map_err(err)?;
             }
         }
-        // Compatibility version of the embedded runtime, separate from the app
-        // version. Required-feature gates remain active.
-        let environment =
-            ExtensionEnvironment::new(&root.join("data"), text(request, "key")?, "5.3.1")
-                .map_err(err)?;
-        Ok(Self {
+        let mut host = Self {
+            managed,
+            _managed_sources: sources,
+
+            grant_lock: Mutex::default(),
+            startup_errors: HashMap::default(),
             environment,
             packages,
             downloads,
             runtimes: Mutex::default(),
-        })
+        };
+        for provider in catalog() {
+            if let Err(error) = host.restore_managed(&provider) {
+                host.startup_errors
+                    .insert(text(&provider, "id")?.to_owned(), error);
+            }
+        }
+        Ok(host)
+    }
+    // The historical packages each use a distinct protocol scope. Only hand
+    // over that provider's existing record; opaque device records stay owned
+    // by the upstream backend. No credential bytes are read or duplicated.
+    fn session_path(&self, id: &str, dir: &Path) -> Result<Option<String>, String> {
+        let app = match id {
+            "amazon" => "amzn@2.3.12",
+            "deezer" => "deezer@1.3.5",
+            "qobuz-web" => "qobuz-web@1.2.21",
+            "tidal-web" => "tidal-web@1.2.5",
+            _ => return Ok(None),
+        };
+        let manifest =
+            ExtensionManifest::parse(&fs::read_to_string(dir.join("manifest.json")).map_err(err)?)
+                .map_err(err)?;
+        let Some(session) = manifest.signed_session else {
+            return Ok(None);
+        };
+        let session = mornye_extensions::signed_session::protocol::defaults(session);
+        if session.namespace != "zarz-v2"
+            || session.platform != "extension"
+            || session.base_url != "https://api.zarz.moe/v2"
+            || session.app_version != app
+        {
+            if session.shared_device_verification {
+                return Err("Provider changed its signed-session scope".into());
+            }
+            return Ok(None);
+        }
+        Ok(Some(mornye_extensions::signed_session::protocol::filename(
+            &session,
+        )?))
+    }
+
+    fn handoff_session(&self, id: &str, dir: &Path, to_manager: bool) -> Result<(), String> {
+        let Some(filename) = self.session_path(id, dir)? else {
+            return Ok(());
+        };
+        let base = self.packages.parent().ok_or("Missing provider data root")?;
+        let direct = base.join("data").join("signed_sessions");
+        let managed = base.join("managed-data").join("signed_sessions");
+        let (from, to) = if to_manager {
+            (&direct, &managed)
+        } else {
+            (&managed, &direct)
+        };
+        for directory in [from, to] {
+            match fs::symlink_metadata(directory) {
+                Ok(m) if m.file_type().is_dir() => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err("Invalid signed-session directory".into()),
+            }
+        }
+        let source = from.join(&filename);
+        match fs::symlink_metadata(&source) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(m) if m.file_type().is_file() => {}
+            _ => return Err("Invalid signed-session record".into()),
+        }
+        let pending = if to_manager {
+            self.environment.pending_auth(id)
+        } else {
+            self.managed.environment().pending_auth(id)
+        }
+        .map_err(err)?;
+        if pending.is_some() {
+            return Err("Finish the current provider verification before updating".into());
+        }
+        let target = to.join(&filename);
+        match fs::symlink_metadata(&target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("Conflicting provider identities require recovery".into()),
+        }
+        fs::create_dir_all(to).map_err(err)?;
+        fs::rename(source, target).map_err(err)
+    }
+    fn restore_managed(&self, provider: &Value) -> Result<(), String> {
+        let id = text(provider, "id")?;
+        let state = self.state(provider)?;
+        let active = &state["active"];
+        if active["managed"] != true {
+            return Ok(());
+        }
+        let load = |rec: &Value| -> Result<(), String> {
+            let dir = self.packages.join(text(rec, "directory")?);
+            let archive = dir.join("package.sflx");
+            let mut bytes = Vec::new();
+            fs::File::open(&archive)
+                .map_err(err)?
+                .take(16 * 1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(err)?;
+            if bytes.len() > 16 * 1024 * 1024
+                || archive_hash(&bytes) != text(rec, "sha256")?
+                || execution_digest(&dir)? != text(rec, "checksum")?
+            {
+                return Err("Installed provider checksum did not match".into());
+            }
+            self.handoff_session(id, &dir, true)?;
+            self.install_managed(id, &archive, self.enabled(id)?)
+        };
+        let previous = &state["previous"];
+        // Seed the manager with the last working generation. Its upgrade()
+        // validates the replacement before retiring a running package.
+        let previous_loaded = previous["managed"] == true && load(previous).is_ok();
+        if let Err(error) = load(active) {
+            let previous = &state["previous"];
+            if previous.is_null() {
+                self.save_state(
+                    id,
+                    &json!({"active":null,"rolled_back_from":active["version"]}),
+                )?;
+                return Ok(());
+            }
+            let previous_dir = self.packages.join(text(previous, "directory")?);
+            let checked = previous["checksum"].as_str();
+            if checked.is_some() && checked != Some(&execution_digest(&previous_dir)?) {
+                return Err(format!("{error}; rollback checksum did not match"));
+            }
+            if previous["managed"] == true {
+                if !previous_loaded {
+                    load(previous)?;
+                }
+            } else {
+                self.handoff_session(id, &previous_dir, false)?;
+                self.load_runtime(&previous_dir, None)?.shutdown();
+            }
+            self.save_state(
+                id,
+                &json!({"active":previous,"rolled_back_from":active["version"]}),
+            )?;
+        }
+        Ok(())
+    }
+    fn install_managed(&self, id: &str, archive: &Path, enabled: bool) -> Result<(), String> {
+        let environment = self.managed.environment();
+        let stored = environment.settings(id).map_err(err)?;
+        if stored.get("_hyperstream_migrated") != Some(&Value::Bool(true)) {
+            let mut merged = stored;
+            for (key, value) in self.environment.settings(id).map_err(err)? {
+                if !key.starts_with('_') {
+                    merged.entry(key).or_insert(value);
+                }
+            }
+            merged.insert("_hyperstream_migrated".into(), json!(true));
+            environment.replace_settings(id, merged).map_err(err)?;
+        }
+        if self
+            .managed
+            .installed_versions()
+            .map_err(err)?
+            .contains_key(id)
+        {
+            self.managed.upgrade(archive).map_err(err)?;
+            return Ok(());
+        }
+        let installed: Value =
+            serde_json::from_str(&self.managed.install(archive).map_err(err)?).map_err(err)?;
+        let info: Vec<Value> =
+            serde_json::from_str(&self.managed.installed().map_err(err)?).map_err(err)?;
+        if let Some(reason) = info
+            .iter()
+            .find(|v| v["id"] == id)
+            .and_then(|v| v["error_message"].as_str())
+        {
+            return Err(reason.to_owned());
+        }
+        if !installed["enabled"].as_bool().unwrap_or(false) {
+            return Err("Provider failed validation".into());
+        }
+        self.managed.set_enabled(id, enabled).map_err(err)?;
+        Ok(())
+    }
+    fn managed_auth(&self, id: &str) -> Result<Value, String> {
+        let result = self.managed.get_extension_pending_auth_json(id)?;
+        if result.is_empty() {
+            // Mornye 5.6 returns an empty string after a successful legacy
+            // preflight, and also when it skipped a disabled/account provider.
+            // Exclude both skip paths before reporting an existing session.
+            let installed: Vec<Value> =
+                serde_json::from_str(&self.managed.installed().map_err(err)?).map_err(err)?;
+            let info = installed
+                .iter()
+                .find(|v| v["id"] == id && v["enabled"] == true && v["status"] == "loaded")
+                .ok_or("Provider is unavailable")?;
+            let settings = self.managed.environment().settings(id).map_err(err)?;
+            let mode = &info["capabilities"]["accountDownloadMode"];
+            if let (Some(key), Some(value)) = (mode["setting"].as_str(), mode["value"].as_str())
+                && settings.get(key).and_then(Value::as_str) == Some(value)
+            {
+                return Err("This provider uses its configured account for authentication".into());
+            }
+            if self
+                .session_path(id, &self.installed_directory(id)?)?
+                .is_none()
+            {
+                return Err("Provider has no supported signed session".into());
+            }
+            return Ok(json!({"authenticated":true,"verification_mode":"provider"}));
+        }
+        let mut response: Value = serde_json::from_str(&result).map_err(err)?;
+        if response["authenticated"] == true {
+            if self
+                .environment
+                .settings("hyperstream.auth")
+                .map_err(err)?
+                .get(id)
+                .is_some_and(|v| !v.is_null())
+            {
+                self.environment
+                    .set_setting("hyperstream.auth", id, Value::Null)
+                    .map_err(err)?;
+            }
+        } else {
+            let owner = response["verification_owner"]
+                .as_str()
+                .or(response["extension_id"].as_str())
+                .unwrap_or(id);
+            let environment = self.managed.environment();
+            let pending = environment
+                .pending_auth(owner)
+                .map_err(err)?
+                .ok_or("Verification no longer pending")?;
+            let owner = environment
+                .resolve_callback_state(&pending.state, false)
+                .map_err(err)?;
+            if response["auth_url"] != pending.auth_url
+                || response["callback_url"] != pending.callback_url
+                || response["verification_owner"]
+                    .as_str()
+                    .is_some_and(|expected| expected != owner)
+            {
+                return Err("Verification challenge changed".into());
+            }
+            self.environment
+                .set_setting("hyperstream.auth", id, json!([owner, pending.state]))
+                .map_err(err)?;
+            response["verification_owner"] = json!(owner);
+        }
+        Ok(response)
+    }
+    fn peek_managed(&self, id: &str) -> Result<Value, String> {
+        let environment = self.managed.environment();
+        let saved = self.environment.settings("hyperstream.auth").map_err(err)?;
+        let challenge = saved.get(id).filter(|v| v.is_array());
+        let owner = challenge.and_then(|v| v[0].as_str()).unwrap_or(id);
+        let Some(pending) = environment.pending_auth(owner).map_err(err)? else {
+            return Ok(Value::Null);
+        };
+        if challenge
+            .as_ref()
+            .is_some_and(|pair| pair[1] != pending.state)
+        {
+            return Ok(Value::Null);
+        }
+        let Ok(owner) = environment.resolve_callback_state(&pending.state, false) else {
+            return Ok(Value::Null);
+        };
+        if challenge.as_ref().is_some_and(|pair| pair[0] != owner) {
+            return Ok(Value::Null);
+        }
+        let mut response = serde_json::to_value(pending).map_err(err)?;
+        response["verification_owner"] = json!(owner);
+        Ok(response)
     }
     fn directory(&self, id: &str) -> Result<PathBuf, String> {
         let e = entry(id)?;
@@ -978,6 +1469,9 @@ impl Host {
                 for key in ["active", "previous"] {
                     let rec = &state[key];
                     if key == "previous" && rec.is_null() {
+                        continue;
+                    }
+                    if key == "active" && rec.is_null() && !state["rolled_back_from"].is_null() {
                         continue;
                     }
                     let version = text(rec, "version")?;
@@ -1037,9 +1531,6 @@ impl Host {
         checked: Option<(&str, &str)>,
     ) -> Result<Arc<ExtensionRuntime>, String> {
         let manifest = fs::read_to_string(dir.join("manifest.json")).map_err(err)?;
-        // Preserve the provider's callback protocol. The scoped authentication
-        // browser captures it without registering that scheme globally.
-        let source = fs::read_to_string(dir.join("index.js")).map_err(err)?;
         let check = if let Some((id, version)) = checked {
             let identity: Value = serde_json::from_str(&manifest).map_err(err)?;
             if identity["name"] != id || identity["version"] != version {
@@ -1049,6 +1540,16 @@ impl Host {
         } else {
             String::new()
         };
+        let parsed = ExtensionManifest::parse(&manifest).map_err(err)?;
+        // Direct loading wraps the provider script and supplies no archive identity.
+        if parsed.signed_session.as_ref().is_some_and(|session| {
+            session.shared_device_verification && session.platform == "extension"
+        }) {
+            return Err("unsupported_shared_device_verification".into());
+        }
+        // Preserve the provider's callback protocol. The scoped authentication
+        // browser captures it without registering that scheme globally.
+        let source = fs::read_to_string(dir.join("index.js")).map_err(err)?;
         let source = format!("{}\n{check}\n{}", include_str!("adapter.js"), source);
         self.environment
             .load(&manifest, &source, RuntimeLimits::default())
@@ -1150,6 +1651,7 @@ impl Host {
             if checked.is_some() && rec["checksum"] != execution_digest(&dir)? {
                 return Err("Installed provider checksum did not match".into());
             }
+            self.handoff_session(id, &dir, false)?;
             self.load_runtime(&dir, checked)
         };
         if state["active"].is_null() {
@@ -1188,86 +1690,220 @@ impl Host {
                             let state = self.state(&e)?;
                             let version = state["active"]["version"].as_str();
                             e["rolled_back_from"] = state["rolled_back_from"].clone();
+                            if matches!(id.as_str(), "amazon" | "deezer")
+                                && version.is_some()
+                                && state["active"]["managed"] != true
+                            {
+                                e["audio"] = json!(true);
+                            }
+                            if matches!(id.as_str(), "qobuz-web" | "tidal-web")
+                                && state["active"]["managed"] == true
+                                && state["active"]["sha256"] != e["sha256"]
+                            {
+                                e["audio"] = json!(false);
+                            }
                             e["installed"] = json!(version.is_some());
                             e["installed_version"] = json!(version);
-                            e["enabled"] = json!(self.enabled(&id).unwrap_or(false));
+                            e["enabled"] = json!(
+                                self.enabled(&id).unwrap_or(false)
+                                    && !self.startup_errors.contains_key(&id)
+                            );
+                            if let Some(error) = self.startup_errors.get(&id) {
+                                e["error_message"] = json!(error);
+                            }
                             Ok::<Value, String>(e)
                         })
                         .collect::<Result<Vec<_>, _>>()?,
                 ));
             }
             "ffmpeg_poll" => {
-                return serde_json::from_str(
-                    &self
-                        .environment
-                        .ffmpeg_commands()
-                        .wait_pending_json(0)
-                        .map_err(err)?,
-                )
-                .map_err(err);
+                let mut pending = Vec::new();
+                for registry in [
+                    self.environment.ffmpeg_commands(),
+                    self.managed.environment().ffmpeg_commands(),
+                ] {
+                    let raw = registry.wait_pending_json(0).map_err(err)?;
+                    pending.extend(serde_json::from_str::<Vec<Value>>(&raw).map_err(err)?);
+                }
+                return Ok(Value::Array(pending));
             }
-            "ffmpeg_active" => {
-                return Ok(json!(
-                    self.environment
-                        .ffmpeg_commands()
-                        .get(text(r, "command_id")?)
-                        .map_err(err)?
-                        .is_some()
-                ));
-            }
-            "ffmpeg_complete" => {
-                self.environment
-                    .ffmpeg_commands()
-                    .complete(
-                        text(r, "command_id")?,
-                        CommandResult {
-                            success: r["success"] == true,
-                            output: r["output"].as_str().unwrap_or("").into(),
-                            error: r["error"].as_str().unwrap_or("").into(),
-                        },
-                    )
-                    .map_err(err)?;
-                return Ok(Value::Null);
+            "ffmpeg_active" | "ffmpeg_complete" => {
+                let command = text(r, "command_id")?;
+                for registry in [
+                    self.environment.ffmpeg_commands(),
+                    self.managed.environment().ffmpeg_commands(),
+                ] {
+                    if registry.get(command).map_err(err)?.is_some() {
+                        if r["op"] == "ffmpeg_active" {
+                            return Ok(json!(true));
+                        }
+                        registry
+                            .complete(
+                                command,
+                                CommandResult {
+                                    success: r["success"] == true,
+                                    output: r["output"].as_str().unwrap_or("").into(),
+                                    error: r["error"].as_str().unwrap_or("").into(),
+                                },
+                            )
+                            .map_err(err)?;
+                        return Ok(Value::Null);
+                    }
+                }
+                return Ok(if r["op"] == "ffmpeg_active" {
+                    json!(false)
+                } else {
+                    Value::Null
+                });
             }
             "cancel" => {
-                self.environment
-                    .download_state()
-                    .cancellation
-                    .cancel(text(r, "request_id")?)
-                    .map_err(err)?;
+                let managed = r["id"]
+                    .as_str()
+                    .map(|id| {
+                        self.state(&entry(id)?)
+                            .map(|s| s["active"]["managed"] == true)
+                    })
+                    .transpose()?;
+                let request = text(r, "request_id")?;
+                if managed != Some(false) {
+                    self.managed
+                        .environment()
+                        .download_state()
+                        .cancellation
+                        .cancel(request)
+                        .map_err(err)?;
+                }
+                if managed != Some(true) {
+                    self.environment
+                        .download_state()
+                        .cancellation
+                        .cancel(request)
+                        .map_err(err)?;
+                }
                 return Ok(Value::Null);
             }
             _ => {}
         }
         let id = text(r, "id")?;
         let expected = entry(id)?;
-        if r["op"] == "pending" {
+        if let Some(error) = self.startup_errors.get(id) {
+            return Err(error.clone());
+        }
+        if r["op"] == "pending" && self.state(&expected)?["active"]["managed"] != true {
             return serde_json::to_value(self.environment.pending_auth(id).map_err(err)?)
                 .map_err(err);
         }
         let slot = self.slot(id);
         let mut slot = slot.lock().map_err(|_| "Provider lock failed")?;
+        let state = self.state(&expected)?;
+        let managed = state["active"]["managed"] == true;
+        if managed
+            && !matches!(
+                text(r, "op")?,
+                "install" | "enable" | "settings" | "save_settings"
+            )
+        {
+            if !self.enabled(id)? {
+                return Err("Enable this provider in Music sources".into());
+            }
+            if self
+                .managed
+                .installed_versions()
+                .map_err(err)?
+                .get(id)
+                .map(String::as_str)
+                != state["active"]["version"].as_str()
+            {
+                return Err("Provider activation changed; reopen Music sources".into());
+            }
+            match text(r, "op")? {
+                "pending" => return self.peek_managed(id),
+                "verify" => return self.managed_auth(id),
+                "grant" => {
+                    let _grant = self
+                        .grant_lock
+                        .lock()
+                        .map_err(|_| "Verification unavailable")?;
+                    let owner = text(r, "owner_id")?;
+                    let pending = self.peek_managed(id)?;
+                    if pending.is_null() {
+                        return Err("Verification no longer pending".into());
+                    }
+                    let environment = self.managed.environment();
+                    let state = text(r, "state")?;
+                    let current = environment
+                        .pending_auth(owner)
+                        .map_err(err)?
+                        .ok_or("Verification no longer pending")?;
+                    if !grant_matches(&pending, owner, state, &current)
+                        || environment
+                            .resolve_callback_state(state, false)
+                            .map_err(err)?
+                            != owner
+                        || self.state(&entry(owner)?)?["active"]["managed"] != true
+                        || !self.enabled(owner)?
+                    {
+                        return Err("Verification belongs to a different provider".into());
+                    }
+                    environment
+                        .set_session_grant(owner, text(r, "grant")?)
+                        .map_err(err)?;
+                    let action = self
+                        .managed
+                        .invoke_action(owner, "completeGrant")
+                        .map_err(err)?;
+                    let response: Value = serde_json::from_str(&action).map_err(err)?;
+                    if response["success"] != true {
+                        return Err("Provider declined the verification grant".into());
+                    }
+                    let confirmed = self.managed_auth(id)?;
+                    if confirmed["authenticated"] != true {
+                        return Err("Provider did not confirm verification".into());
+                    }
+                    return Ok(confirmed);
+                }
+                "call" | "download" => {
+                    if matches!(
+                        r["method"].as_str(),
+                        Some("checkAvailability" | "hyperstreamDownload" | "hyperstreamResolve")
+                    ) {
+                        let auth = self
+                            .managed_auth(id)
+                            .map_err(|error| format!("signed-session-preflight: {error}"))?;
+                        if auth["authenticated"] != true {
+                            return Ok(json!({"needs_verification":true,"session_preflight":true}));
+                        }
+                    }
+                    return managed_providers::dispatch(
+                        &self.managed,
+                        id,
+                        r,
+                        &self.downloads,
+                        state["active"]["sha256"] == expected["sha256"],
+                    );
+                }
+                _ => return Err("Unknown provider operation".into()),
+            }
+        }
         match text(r, "op")? {
             "install" => {
                 let path = Path::new(text(r, "path")?);
+                let state = self.state(&expected)?;
+                let installed = state["active"]["version"].as_str();
                 let selected = if r["update"].is_null() {
                     &expected
                 } else {
-                    if !patch_allowed(
-                        id,
-                        text(&expected, "version")?,
-                        text(&r["update"], "version")?,
-                    ) {
+                    let candidate = text(&r["update"], "version")?;
+                    if !update_allowed(id, text(&expected, "version")?, candidate)
+                        || !installed.is_some_and(|current| newer_same_major(current, candidate))
+                    {
                         return Err("Unsupported provider update".into());
                     }
                     &r["update"]
                 };
                 let version = text(selected, "version")?;
-                let state = self.state(&expected)?;
-                if let Some(current) = state["active"]["version"].as_str() {
-                    if triplet(version) < triplet(current) {
-                        return Err("Provider downgrades are unsupported".into());
-                    }
+                if installed.is_some_and(|current| triplet(version) < triplet(current)) {
+                    return Err("Provider downgrades are unsupported".into());
                 }
                 if state["rolled_back_from"] == version {
                     return Err("This provider version previously failed validation".into());
@@ -1278,10 +1914,7 @@ impl Host {
                     .take(16 * 1024 * 1024 + 1)
                     .read_to_end(&mut bytes)
                     .map_err(err)?;
-                let hash: String = Sha256::digest(&bytes)
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
+                let hash = archive_hash(&bytes);
                 if bytes.len() > 16 * 1024 * 1024 || hash != text(selected, "sha256")? {
                     return Err("Provider package checksum did not match".into());
                 }
@@ -1300,10 +1933,84 @@ impl Host {
                 }
                 let staging = tempfile::tempdir_in(&self.packages).map_err(err)?;
                 package.extract(staging.path(), &|| Ok(())).map_err(err)?;
-                self.activate_package(id, selected, staging.path(), &mut slot)?;
+                let shared = package
+                    .manifest
+                    .signed_session
+                    .as_ref()
+                    .is_some_and(|s| s.shared_device_verification && s.platform == "extension");
+                if shared {
+                    if !matches!(id, "amazon" | "deezer" | "tidal-web" | "qobuz-web") {
+                        return Err("Unsupported shared provider".into());
+                    }
+                    let generation = tempfile::Builder::new()
+                        .prefix(&format!("{id}.gen-"))
+                        .tempdir_in(&self.packages)
+                        .map_err(err)?;
+                    for name in ["manifest.json", "index.js"] {
+                        fs::rename(staging.path().join(name), generation.path().join(name))
+                            .map_err(err)?;
+                    }
+                    let archived = generation.path().join("package.sflx");
+                    fs::copy(archive.path(), &archived).map_err(err)?;
+                    let checksum = execution_digest(generation.path())?;
+                    let name = generation.path().file_name().unwrap().to_string_lossy();
+                    let enabled = installed.is_none() || self.enabled(id)?;
+
+                    if self.environment.pending_auth(id).map_err(err)?.is_some()
+                        || self
+                            .managed
+                            .environment()
+                            .pending_auth(id)
+                            .map_err(err)?
+                            .is_some()
+                    {
+                        return Err(
+                            "Finish the current provider verification before updating".into()
+                        );
+                    }
+                    self.session_path(id, generation.path())?;
+                    if let Some(old) = slot.take() {
+                        old.shutdown();
+                    }
+                    if installed.is_none() {
+                        self.environment
+                            .set_setting(id, "_hyperstream_enabled", json!(true))
+                            .map_err(err)?;
+                    }
+                    self.save_state(id,&json!({"active":{"managed":true,"sha256":hash,"version":version,"directory":name,"checksum":checksum},"previous":state["active"]}))?;
+                    let activation = self
+                        .handoff_session(id, generation.path(), true)
+                        .and_then(|()| self.install_managed(id, &archived, enabled));
+                    if let Err(error) = activation {
+                        if state["active"].is_null() {
+                            self.save_state(
+                                id,
+                                &json!({"active":null,"rolled_back_from":version}),
+                            )?;
+                        } else {
+                            self.save_state(id, &state)?;
+                            if state["active"]["managed"] != true {
+                                self.handoff_session(id, &self.installed_directory(id)?, false)?;
+                            }
+                        }
+                        return Err(error);
+                    }
+                    let _ = generation.keep();
+                    self.retire(id, &state["previous"], &state["active"]);
+                } else {
+                    if state["active"]["managed"] == true {
+                        return Err("Shared provider requires a reviewed package".into());
+                    }
+                    self.activate_package(id, selected, staging.path(), &mut slot)?;
+                }
                 Ok(Value::Null)
             }
             "enable" => {
+                if managed {
+                    self.managed
+                        .set_enabled(id, r["enabled"].as_bool().ok_or("Missing enabled state")?)
+                        .map_err(err)?;
+                }
                 self.environment
                     .set_setting(id, "_hyperstream_enabled", r["enabled"].clone())
                     .map_err(err)?;
@@ -1318,11 +2025,31 @@ impl Host {
                         .map_err(err)?,
                 )
                 .map_err(err)?;
-                Ok(
-                    json!({"fields":manifest["settings"],"values":self.environment.settings(id).map_err(err)?}),
-                )
+                let values = if managed {
+                    self.managed.environment().settings(id)
+                } else {
+                    self.environment.settings(id)
+                }
+                .map_err(err)?;
+                Ok(json!({"fields":manifest["settings"],"values":values}))
             }
             "save_settings" => {
+                if managed {
+                    let mut values = self.managed.environment().settings(id).map_err(err)?;
+                    for (k, v) in r["values"].as_object().ok_or("Missing settings")? {
+                        if !k.starts_with('_') {
+                            values.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if self.enabled(id)? {
+                        self.managed.update_settings(id, values).map_err(err)?;
+                    } else {
+                        self.managed
+                            .environment()
+                            .replace_settings(id, values)
+                            .map_err(err)?;
+                    }
+                }
                 for (key, value) in r["values"].as_object().ok_or("Missing settings")? {
                     if !key.starts_with('_') {
                         self.environment
@@ -1339,9 +2066,12 @@ impl Host {
                 let runtime = self.runtime(id, &mut slot)?;
                 let result = (|| match op {
                     "verify" => {
-                        runtime
+                        if !runtime
                             .preflight_signed_session(None, 60_000)
-                            .map_err(err)?;
+                            .map_err(err)?
+                        {
+                            return Ok(json!({"authenticated":true}));
+                        }
                         serde_json::to_value(self.environment.pending_auth(id).map_err(err)?)
                             .map_err(err)
                     }
@@ -1350,7 +2080,11 @@ impl Host {
                             .environment
                             .resolve_callback_state(text(r, "state")?, false)
                             .map_err(err)?;
-                        if owner != id {
+                        if owner != id
+                            || r["owner_id"]
+                                .as_str()
+                                .is_some_and(|expected| expected != owner)
+                        {
                             return Err("Verification belongs to a different provider".into());
                         }
                         self.environment
@@ -1359,7 +2093,15 @@ impl Host {
                         let value = runtime
                             .call("hyperstreamCompleteGrant", "[]", None, 60_000)
                             .map_err(err)?;
-                        serde_json::from_str(&value).map_err(err)
+                        let result: Value = serde_json::from_str(&value).map_err(err)?;
+                        if result["success"] == false
+                            || runtime
+                                .preflight_signed_session(None, 60_000)
+                                .map_err(err)?
+                        {
+                            return Err("Provider did not confirm verification".into());
+                        }
+                        Ok(json!({"authenticated":true}))
                     }
                     "call" | "download" => {
                         let request_id = text(r, "request_id")?;

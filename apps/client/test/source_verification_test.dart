@@ -17,7 +17,10 @@ Map<String, String> challenge(String id, {String scheme = 'mornye'}) => {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   test('callbacks and copied grant fields retain state validation', () {
-    final pending = SourceVerification(challenge('qobuz-web'));
+    final pending = SourceVerification(
+      challenge('qobuz-web'),
+      providerId: 'qobuz-web',
+    );
     for (final text in [
       'grant=gr_synthetic',
       '  grant=gr_synthetic  ',
@@ -38,6 +41,8 @@ void main() {
       'https://example.test/?grant=one',
       'mornye://other?grant=one',
       'mornye://session-grant?grant=one',
+      'hyperstream://session-grant?grant=one&state=synthetic-qobuz-web',
+      'mornye://session-grant?grant=one&state=synthetic-qobuz-web#extra',
     ]) {
       expect(
         () => pending.grant(text, manual: true),
@@ -57,6 +62,22 @@ void main() {
     );
   });
 
+  test('pending callback requires one state and a valid owner', () {
+    for (final pending in [
+      challenge('tidal-web'),
+      {
+        ...challenge('qobuz-web'),
+        'callback_url': 'mornye://session-grant?state=one&state=two',
+      },
+      {...challenge('qobuz-web'), 'verification_owner': ''},
+    ]) {
+      expect(
+        () => SourceVerification(pending, providerId: 'qobuz-web'),
+        throwsA(isA<SourceException>()),
+      );
+    }
+  });
+
   late Directory directory;
   late MornyeSources sources;
   late Map<String, String> saved;
@@ -64,6 +85,9 @@ void main() {
   late List<Map<String, dynamic>> calls;
   late Future<String> Function(Uri, String) browser;
   late bool rejectGrant;
+  late bool grantAuthenticated;
+  late bool noChallenge;
+  late Set<String> authenticated;
   setUp(() async {
     directory = await Directory.systemTemp.createTemp(
       'hyperstream-verification-',
@@ -72,6 +96,9 @@ void main() {
     pending = {};
     calls = [];
     rejectGrant = false;
+    grantAuthenticated = true;
+    noChallenge = false;
+    authenticated = {};
     browser = (_, _) async => throw PlatformException(code: 'CANCELED');
     sources = MornyeSources(
       directory: () async => directory,
@@ -89,13 +116,29 @@ void main() {
           case 'ffmpeg_poll':
             return [];
           case 'pending':
+            if (authenticated.contains(id)) return {'authenticated': true};
             return pending[id];
           case 'verify':
+            if (authenticated.contains(id)) return {'authenticated': true};
+            if (noChallenge) return null;
             return pending[id!] ??= challenge(id);
           case 'grant':
-            expect(request['state'], 'synthetic-$id');
+            final owner =
+                pending[id]?['verification_owner'] ??
+                pending[id]?['extension_id'];
+            expect(request['owner_id'], owner);
+            expect(request['state'], 'synthetic-$owner');
             if (rejectGrant) {
               throw const MornyeHostException('private grant detail');
+            }
+            if (grantAuthenticated) {
+              for (final entry in pending.entries) {
+                if ((entry.value['verification_owner'] ?? entry.key) == owner) {
+                  authenticated.add(entry.key);
+                }
+              }
+              pending.removeWhere((key, _) => authenticated.contains(key));
+              return {'authenticated': true};
             }
             pending.remove(id);
             return {'success': true};
@@ -185,7 +228,7 @@ void main() {
     },
   );
 
-  for (final id in ['qobuz-web', 'tidal-web', 'amazon']) {
+  for (final id in ['qobuz-web', 'tidal-web', 'amazon', 'deezer']) {
     test(
       '$id browser cancellation preserves the challenge for bare grant paste',
       () async {
@@ -212,6 +255,58 @@ void main() {
       },
     );
   }
+
+  test('shared verification completes via its owner and retries callers', () async {
+    const owner = 'qobuz-web';
+    const ids = [owner, 'tidal-web', 'amazon', 'deezer'];
+    final shared = challenge(owner)
+      ..remove('extension_id')
+      ..['verification_owner'] = owner;
+    pending.addEntries(ids.map((id) => MapEntry(id, shared)));
+    var opens = 0;
+    browser = (_, scheme) async {
+      opens++;
+      return '$scheme://session-grant?state=synthetic-qobuz-web&grant=gr_synthetic';
+    };
+    sources.presentVerification = sources.verify;
+    await Future.wait([
+      for (final id in ids.reversed)
+        sources
+            .withVerification(() async {
+              if (!authenticated.contains(id)) {
+                throw ProviderVerificationRequired(id);
+              }
+              return id;
+            })
+            .then((result) => expect(result, id)),
+    ]);
+    expect(opens, 1);
+    final exchange = calls.where((r) => r['op'] == 'grant').single;
+    expect(exchange['id'], 'deezer');
+    expect(exchange['owner_id'], owner);
+  });
+
+  test('missing challenge cannot imply a successful verification', () async {
+    noChallenge = true;
+    await expectLater(
+      sources.verify('qobuz-web'),
+      throwsA(isA<SourceException>()),
+    );
+    expect(calls.where((r) => r['op'] == 'grant'), isEmpty);
+  });
+
+  test(
+    'a removed challenge cannot substitute for grant confirmation',
+    () async {
+      pending['qobuz-web'] = challenge('qobuz-web');
+      grantAuthenticated = false;
+      await expectLater(
+        sources.pasteVerification('qobuz-web', 'grant=gr_synthetic'),
+        throwsA(isA<SourceException>()),
+      );
+      expect(pending, isEmpty);
+    },
+  );
 
   for (final scheme in ['mornye', 'hyperstream']) {
     test('automatic return captures the pending $scheme callback', () async {

@@ -13,9 +13,18 @@ The user has confirmed working playback on Windows and a sideloaded iPhone build
 
 ## Development handoff
 
-**0.71.1** addresses the duplicate search results, repeated failed audio requests
-and missed fallback opportunities reported on **0.71.0 build 104**. Recheck
-the reported songs and source picker on a physical iPhone after sideloading.
+**0.72.0** adds shared device verification through Mornye 5.6.0 for
+Qobuz, Tidal, Amazon Music and Deezer. All seven remote providers install
+compatible stable minor and patch updates automatically. Only major upgrades
+await review. Existing installations keep their provider identities.
+New secure installations can share verification when the gateway allows it.
+Check the tag and local release record for delivery status.
+The previous delivery was 0.71.1 build 106.
+
+On iPhone, check upgrade settings, shared verification, search groups and
+fallback. Amazon Music and Deezer now supply catalog matches for playback
+through an enabled audio source. Qobuz and Tidal prepare audio locally.
+
 For packaged builds, use the annotated version tag to find the exact commit,
 GitHub Actions run and attempt. The local release helper writes
 `releases/latest.json` only after checking both platform packages.
