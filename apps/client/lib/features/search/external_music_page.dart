@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import '../../models/library.dart';
 import '../../models/source_reference.dart';
 import '../../services/external_provider.dart';
+import '../../services/external_sources.dart';
 import '../../services/music_link.dart';
 import '../../services/music_provider.dart';
 import '../../services/music_sources.dart';
@@ -352,19 +353,32 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
     final names = {
       for (final entry in sources.onlineSources) entry.id: entry.name,
     };
+    final catalogOnlyIds = {
+      for (final extension
+          in sources.extensions?.enabled ?? const <MornyeExtension>[])
+        if (!extension.audio) 'mornye:${extension.id}',
+    };
     final sourceIds = choices.map((t) => t.source!.sourceId).toSet();
-    final sourceNames =
-        sourceIds.map((id) => names[id] ?? musicSourceName(id)).toList()
-          ..sort();
+    String listNames(Iterable<String> ids) =>
+        (ids.map((id) => names[id] ?? musicSourceName(id)).toList()..sort())
+            .join(', ');
+    final catalogIds = sourceIds.intersection(catalogOnlyIds);
+    final audioIds = sourceIds.difference(catalogOnlyIds);
     final count = sourceIds.length == 1
         ? '${choices.length} versions'
         : '${sourceIds.length} sources';
-    final details = '$count: ${sourceNames.join(', ')}';
+    final details = sourceIds.length == 1 || catalogIds.isEmpty
+        ? '$count: ${listNames(sourceIds)}'
+        : [
+            count,
+            if (audioIds.isNotEmpty) 'Audio sources: ${listNames(audioIds)}',
+            'Catalog only: ${listNames(catalogIds)}',
+          ].join('. ');
     return Tooltip(
       message: details,
       excludeFromSemantics: true,
       child: InkWell(
-        onTap: () => _chooseSource(track, choices, names),
+        onTap: () => _chooseSource(track, choices, names, catalogOnlyIds),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -387,6 +401,7 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
     Track track,
     List<Track> choices,
     Map<String, String> names,
+    Set<String> catalogOnlyIds,
   ) async {
     // Snapshot the queue while later providers may still be publishing.
     final queue = tracks.where((t) => t.source!.available).toList();
@@ -412,6 +427,8 @@ class _ExternalMusicPageState extends State<ExternalMusicPage> {
                 ),
                 subtitle: Text(
                   [
+                    if (catalogOnlyIds.contains(item.source!.sourceId))
+                      'Catalog only',
                     if (item.album.isNotEmpty) item.album,
                     item.artist,
                     if (item.duration > Duration.zero)

@@ -496,6 +496,60 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('mixed online sources distinguish catalog-only choices', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(320, 700));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    const recording = {
+      'id': 'recording',
+      'name': 'Shared recording',
+      'artists': 'Artist',
+      'duration_ms': 180000,
+      'isrc': 'USABC2200123',
+    };
+    final catalogs = _SearchCatalogs(catalogOnly: {'tidal-web'})
+      ..held.addAll({
+        for (final id in ['tidal-web', 'ytmusic-spotiflac', 'soundcloud'])
+          id: Completer<dynamic>()..complete([recording]),
+      });
+    final sources = _SearchMusicSources(catalogs, scope: null);
+    addTearDown(() {
+      sources.dispose();
+      catalogs.dispose();
+    });
+
+    await mount(tester, (_) async => results(), sources: sources);
+    await query(tester, 'Shared');
+    await tester.tap(find.byKey(const ValueKey('search-online-toggle')));
+    await tester.pumpAndSettle();
+
+    const details =
+        '3 sources. Audio sources: SoundCloud, YouTube Music. Catalog only: Tidal';
+    final subtitle = find.text('3 sources · Artist');
+    expect(find.text('Shared recording'), findsOneWidget);
+    expect(find.byTooltip(details), findsOneWidget);
+    expect(tester.widget<Text>(subtitle).semanticsLabel, 'Artist. $details');
+
+    await tester.ensureVisible(subtitle);
+    await tester.tap(subtitle);
+    await tester.pumpAndSettle();
+    final sheet = find.byType(BottomSheet);
+    for (final name in ['SoundCloud', 'Tidal', 'YouTube Music']) {
+      final choice = find.descendant(of: sheet, matching: find.text(name));
+      final tile = tester.widget<ListTile>(
+        find.ancestor(of: choice, matching: find.byType(ListTile)),
+      );
+      expect(
+        (tile.subtitle! as Text).data,
+        name == 'Tidal' ? 'Catalog only · Artist · 3:00' : 'Artist · 3:00',
+      );
+    }
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
     'online failure leaves library matches usable and retry only requests online',
     (tester) async {
@@ -832,7 +886,7 @@ void main() {
 }
 
 class _SearchCatalogs extends MornyeSources {
-  _SearchCatalogs() {
+  _SearchCatalogs({Set<String> catalogOnly = const {}}) {
     extensions = [
       for (final entry in [
         ('tidal-web', 'Tidal'),
@@ -845,7 +899,7 @@ class _SearchCatalogs extends MornyeSources {
           'version': '1.0.0',
           'download_url': 'https://example.test/extension',
           'sha256': 'synthetic',
-          'audio': true,
+          'audio': !catalogOnly.contains(entry.$1),
           'installed': true,
           'enabled': true,
         }),

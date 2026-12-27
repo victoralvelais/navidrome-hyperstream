@@ -95,8 +95,9 @@ source that supplies audio. Sending a song to a folder still uses its original
 catalog selection and import settings.
 
 In **All sources**, tap a song to play or tap the source or version count
-to select an individual catalog entry. The count includes catalog results
-such as Spotify. It does not guarantee that every service can play the song.
+to select an individual catalog entry. The count includes catalog matches.
+Hold the count to see which services can supply audio and which only list
+the recording. A service that supports audio may still lack an eligible copy.
 Single-source searches, pasted links, albums and playlists keep their own
 entries and order.
 
@@ -115,13 +116,19 @@ In **Home > Music sources > Preferred streaming quality**, choose **Auto**
 (the default), **256 kbps or better**, **320 kbps or better** or **Lossless**.
 The setting applies to playback and leaves import conversion settings alone.
 With an explicit target, Spotify entries, SoundCloud tracks and grouped
-results can check up to three eligible sources before playback. This can take
-a few extra seconds. The check needs a confirmed recording code and matching
-catalog details. It uses the first confirmed stream that meets the target.
-For example, a SoundCloud upload at 160 kbps can play from a matching FLAC
-source. When no higher-quality copy can be confirmed, the original remains
-eligible. An unknown bitrate alone cannot satisfy a bitrate target.
-HyperStream does not re-encode a low-bitrate stream to make it meet the target.
+results can check up to three eligible sources before playback. The recording
+code, title, artist and duration must agree. HyperStream uses the first
+confirmed copy that meets the target. Checks share up to six seconds for
+catalog lookups and up to twelve seconds for preparing and inspecting files.
+The player reserves time for the original source.
+
+At **320 kbps or better**, a matching Tidal or Qobuz FLAC can take the place
+of a 160 kbps SoundCloud stream. HyperStream checks the prepared audio and
+plays the same file if it qualifies. FLAC and ALAC meet every quality target
+even when the bitrate is unknown or below 320 kbps. For lossy files, the
+audio stream's bitrate must meet the target. Container estimates and local
+conversions do not count. If no upgrade is confirmed, the original remains
+eligible.
 
 The selected recording stays fixed once playback starts, including during
 seeks and camera soundtrack capture. A saved manual recording choice takes
@@ -130,21 +137,24 @@ priority. Provider verification and stream-only restrictions still apply.
 Now Playing shows the audio provider's colored icon and name; Spotify catalog
 matches show the provider actually supplying audio. Your server songs show a
 library icon and **Navidrome**, rather than implying the file is on the phone.
-Known codec/format and kbps appear alongside the source. Prepared local files are
-probed without blocking playback; direct streams use provider-reported bitrate
+Known codec, format and kbps appear alongside the source. Files checked for a
+quality upgrade reuse the result in Now Playing. Other prepared files are
+checked in the background. Direct streams use provider-reported bitrate
 when available. An **≈** marks a file-level estimate that can include artwork or
 container overhead. Unknown bitrate stays absent, and bitrate is not a measure of
 lossless compression quality or the original upload's quality.
 
-If playback fails, tap **Playback details → Copy diagnostics** and include the
-report when describing the failed song/action. It is also available under
-**Queue → Player info → Playback details** after recovery. Capture it before
-restarting: the last 80 events live only in memory. Reports contain fixed stage
-labels, timing, provider versions, recognized failure reasons, and HTTP/native
-codes; they omit song names/IDs, account data, addresses, paths, URLs and raw error
-text. Nothing is automatically uploaded. Release builds include the app version.
-An unclassified error needs further investigation; this report does not claim an
-upstream service has been fixed or bypass verification.
+If playback fails or the quality is lower than expected, open **Playback details**
+and tap **Copy diagnostics**. You can also reach the report under
+**Queue → Player info → Playback details** after recovery. Look for `quality`
+events such as `below-target`, `quality-unknown` and `timeout`.
+
+Copy the report before restarting. The last 80 events live only in memory.
+Reports include stage labels, timing, provider versions, recognized failure
+reasons and HTTP or native codes. They omit song names and IDs, account data,
+addresses, paths, URLs and raw error text. Nothing is automatically uploaded.
+Release builds include the app version. An unclassified error needs further
+investigation.
 
 For failed availability checks, `availability_failure_origin` distinguishes
 a signed session check (`sessionPreflight`), a provider's returned response

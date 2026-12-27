@@ -149,15 +149,17 @@ class PlaybackService extends BaseAudioHandler {
   late final ValueListenable<Map<String, SourcePlaybackInfo>>
   _sourcePlaybackInfo;
 
-  String _playbackSource(Track track) => track.source == null
-      ? 'navidrome'
-      : _sourcePlaybackInfo.value[track.source!.identity]?.sourceId ??
-            track.source!.sourceId;
+  String _playbackSource(Track track) {
+    final source = track.source;
+    if (source == null) return 'navidrome';
+    return _sourcePlaybackInfo.value[source.playbackSelectionKey]?.sourceId ??
+        source.sourceId;
+  }
 
   String _audioDetails(Track track) {
     final source = track.source;
     if (source == null) return track.audioDetails;
-    return _sourcePlaybackInfo.value[source.identity]?.label ??
+    return _sourcePlaybackInfo.value[source.playbackSelectionKey]?.label ??
         [
           musicSourceName(source.sourceId),
           if (track.audioDetails.isNotEmpty) track.audioDetails,

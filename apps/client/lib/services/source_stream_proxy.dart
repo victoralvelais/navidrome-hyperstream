@@ -28,26 +28,31 @@ class SourceStreamProxy {
   final Future<SourcePlaybackInfo?> Function(File, String) probeAudio;
   HttpServer? _server;
   var _token = MornyeSources.nonce();
-  final _tracks = <String, SourceReference>{};
-  final _failures = <String, SourceException>{};
+  final _selections = <String, String>{};
+  final _tracks = <String, ({String selection, SourceReference track})>{};
+  final _failures = <_MediaKey, SourceException>{};
   // Native clients can repeat a load with HEAD, GET or a new byte range.
   // Keep terminal results on that URL only, even when media entries are evicted.
-  final _terminalFailures = <(String, String?)>{};
+  final _terminalFailures = <(_MediaKey, String?)>{};
   int _nextAttempt = 0;
-  var _readyVersions = <String, int>{};
+  var _readyVersions = <_MediaKey, int>{};
   int _readySequence = 0;
   SourceException? failureFor(SourceReference track) =>
-      _failures[_mediaKey(track)];
-  var _media = <String, Future<SourceStreamMedia>>{};
+      _failures[_mediaKey(track.playbackSelectionKey)];
+  var _media = <_MediaKey, Future<SourceStreamMedia>>{};
   var _cameraSelections =
       <
         String,
-        ({String key, Future<SourceStreamMedia> entry, SourceStreamMedia media})
+        ({
+          _MediaKey key,
+          Future<SourceStreamMedia> entry,
+          SourceStreamMedia media,
+        })
       >{};
   _StagedPlayback? _staged;
   // A later byte range must use the same recording and encoding, even if
   // our small media cache has since evicted this track's URL.
-  var _pinned = <String, ({MornyePlaybackSession session, bool prepared})>{};
+  var _pinned = <_MediaKey, ({MornyePlaybackSession session, bool prepared})>{};
   var _clients = <HttpClient>{};
   var _closed = Completer<void>();
   bool get started => _server != null;
@@ -68,8 +73,14 @@ class SourceStreamProxy {
         'Music playback is still starting. Try again.',
       );
     }
-    final id = track.identity;
-    _tracks[id] = track;
+    // The loopback path uses an opaque ID per selection. Matching facts stay
+    // in memory and repeat attempts do not need another registration.
+    final selection = track.playbackSelectionKey;
+    final id = _selections.putIfAbsent(selection, () {
+      final id = _selections.length.toString();
+      _tracks[id] = (selection: selection, track: _snapshot(track));
+      return id;
+    });
     return Uri(
       scheme: 'http',
       host: '127.0.0.1',
@@ -79,19 +90,24 @@ class SourceStreamProxy {
     );
   }
 
-  String _mediaKey(SourceReference track) =>
-      '${track.identity}@${sources.revision}';
+  static SourceReference _snapshot(SourceReference track) =>
+      track.alternates.isEmpty ? track : track.withAlternates(track.alternates);
+
+  _MediaKey _mediaKey(String selection) =>
+      (selection: selection, revision: sources.revision);
 
   // A new selection belongs to its caller until native playback consumes it.
   // In particular, stopping/resetting the previous player must not cancel it.
   Future<void> preflight(SourceReference track, Future<void> abort) async {
     _discardStaged();
-    final staged = _StagedPlayback(_mediaKey(track));
+    final reference = _snapshot(track);
+    final selection = reference.playbackSelectionKey;
+    final staged = _StagedPlayback(_mediaKey(selection));
     _staged = staged;
     staged.media = Future.sync(
       () =>
-          resolvePreflight?.call(track, staged.abort.future) ??
-          _acquire(track, staged.abort.future),
+          resolvePreflight?.call(reference, staged.abort.future) ??
+          _acquire(reference, staged.abort.future),
     );
     unawaited(
       abort.then((_) {
@@ -105,7 +121,7 @@ class SourceStreamProxy {
           throw const SourceException('Playback cancelled.', retryable: false);
         }),
       ]);
-      if (staged.id != _mediaKey(track)) {
+      if (staged.id != _mediaKey(selection)) {
         throw const SourceException(
           'Your music sources changed. Try playing this song again.',
         );
@@ -134,9 +150,9 @@ class SourceStreamProxy {
   }
 
   Future<SourceStreamMedia> _resolve(
-    String id,
+    _MediaKey id,
     SourceReference track,
-    Map<String, Future<SourceStreamMedia>> cache,
+    Map<_MediaKey, Future<SourceStreamMedia>> cache,
     Future<void> abort, {
     bool refresh = false,
   }) async {
@@ -184,7 +200,10 @@ class SourceStreamProxy {
     Future<void> abort,
   ) async {
     if (resolve != null) return await resolve!(track);
-    final session = MornyeAcquisition(sources).playback(track, abort);
+    final session = MornyeAcquisition(
+      sources,
+      probeAudio: probeAudio,
+    ).playback(track, abort);
     return _nextMedia(session);
   }
 
@@ -256,7 +275,7 @@ class SourceStreamProxy {
     final clients = _clients;
     var client = _client()..connectionTimeout = const Duration(seconds: 30);
     clients.add(client);
-    String? id;
+    _MediaKey? id;
     String? attempt;
     SourceException? upstreamFailure;
     SourceStreamMedia? usedMedia;
@@ -268,24 +287,25 @@ class SourceStreamProxy {
     var servingAudio = false;
     final purpose = request.headers['x-hyperstream-camera-source'];
     final camera = purpose?.singleOrNull == '1';
-    bool currentFailure() =>
-        !camera &&
-        !closed.isCompleted &&
-        !servingAudio &&
-        (activeTrack == null ||
-            (id == _mediaKey(activeTrack) &&
-                readyVersions[id] == readyVersionAtStart));
+    bool currentFailure() {
+      final key = id;
+      return !camera &&
+          !closed.isCompleted &&
+          !servingAudio &&
+          (key == null ||
+              (key.revision == sources.revision &&
+                  readyVersions[key] == readyVersionAtStart));
+    }
+
     void recordSelection(Future<SourceStreamMedia>? entry) {
       final media = usedMedia;
       final key = id;
-      final track = activeTrack;
       if (!closed.isCompleted &&
           key != null &&
-          track != null &&
           media != null &&
           entry != null &&
           identical(cache[key], entry)) {
-        selections[track.identity] = (key: key, entry: entry, media: media);
+        selections[key.selection] = (key: key, entry: entry, media: media);
       }
     }
 
@@ -293,7 +313,7 @@ class SourceStreamProxy {
       servingAudio = true;
       if (!closed.isCompleted) {
         sources.issue.value = null;
-        final track = _tracks[request.uri.pathSegments[1]];
+        final track = activeTrack;
         final media = usedMedia;
         if (track != null && media != null) {
           final session = media.session;
@@ -307,7 +327,7 @@ class SourceStreamProxy {
             pins[mediaId] = (session: session, prepared: media.file != null);
           }
           if (mediaId != null) {
-            if (mediaId == _mediaKey(track)) _failures.remove(mediaId);
+            if (mediaId.revision == sources.revision) _failures.remove(mediaId);
             readyVersions[mediaId] = ++_readySequence;
           }
           final sourceId =
@@ -321,7 +341,10 @@ class SourceStreamProxy {
                   bitRate: media.bitRate,
                 ),
           );
-          if (media.file != null && media.probing == null && onMedia != null) {
+          if (media.file != null &&
+              media.info == null &&
+              media.probing == null &&
+              onMedia != null) {
             final entry = cache[id];
             media.probing = () async {
               try {
@@ -350,13 +373,14 @@ class SourceStreamProxy {
 
     try {
       final parts = request.uri.pathSegments;
-      final track = parts.length == 2 && parts[0] == _token
+      final registered = parts.length == 2 && parts[0] == _token
           ? _tracks[parts[1]]
           : null;
-      if (track == null || !['GET', 'HEAD'].contains(request.method)) {
+      if (registered == null || !['GET', 'HEAD'].contains(request.method)) {
         request.response.statusCode = HttpStatus.notFound;
         return;
       }
+      final (:selection, :track) = registered;
       if (camera) {
         if (request.method != 'GET' ||
             !track.allowsDownload ||
@@ -365,12 +389,12 @@ class SourceStreamProxy {
           return;
         }
         client.autoUncompress = false;
-        final selected = selections[track.identity];
+        final selected = selections[selection];
         if (selected == null ||
             !identical(cache[selected.key], selected.entry) ||
             !identical(await selected.entry, selected.media) ||
             !identical(cache[selected.key], selected.entry) ||
-            selections[track.identity] != selected ||
+            selections[selection] != selected ||
             closed.isCompleted) {
           request.response.statusCode = HttpStatus.serviceUnavailable;
           return;
@@ -379,7 +403,7 @@ class SourceStreamProxy {
         return;
       }
       activeTrack = track;
-      id = _mediaKey(track);
+      id = _mediaKey(selection);
       readyVersionAtStart = readyVersions[id];
       attempt = request.uri.queryParameters['attempt'];
       if (_terminalFailures.contains((id, attempt))) {
@@ -859,6 +883,7 @@ class SourceStreamProxy {
     }
     _clients = {};
     _tracks.clear();
+    _selections.clear();
     _failures.clear();
     _terminalFailures.clear();
     _readyVersions = {};
@@ -885,9 +910,11 @@ class SourceStreamProxy {
   }
 }
 
+typedef _MediaKey = ({String selection, int revision});
+
 class _StagedPlayback {
   _StagedPlayback(this.id);
-  final String id;
+  final _MediaKey id;
   final abort = Completer<void>();
   late final Future<SourceStreamMedia> media;
   bool ready = false;
@@ -903,7 +930,7 @@ class SourceStreamMedia {
     this.sourceId,
     this.format,
     this.bitRate,
-  });
+  }) : info = file?.playbackInfo;
   final Uri? uri;
   final String? sourceId;
   final String? format;

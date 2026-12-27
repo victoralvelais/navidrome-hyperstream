@@ -451,7 +451,7 @@ void main() {
       await tester.pump();
       expect(player.loaded, hasLength(1));
       info.value = {
-        song.source!.identity: const SourcePlaybackInfo(
+        song.source!.playbackSelectionKey: const SourcePlaybackInfo(
           sourceId: 'mornye:qobuz-web',
           format: 'flac',
         ),
@@ -477,7 +477,7 @@ void main() {
       expect(playback.mediaItem.value?.extras?['audioDetails'], 'Qobuz · FLAC');
 
       info.value = {
-        song.source!.identity: const SourcePlaybackInfo(
+        song.source!.playbackSelectionKey: const SourcePlaybackInfo(
           sourceId: 'mornye:tidal-web',
           format: 'aac',
           bitRate: 132,
@@ -499,6 +499,78 @@ void main() {
       );
     },
   );
+  testWidgets(
+    'late raw SoundCloud updates leave grouped playback details intact',
+    (tester) async {
+      const metadata = (title: 'Song', artist: 'Artist', durationMs: 120000);
+      const raw = SourceReference(
+        sourceId: 'mornye:soundcloud',
+        trackId: 'one',
+        isrc: 'USAAA2400001',
+        catalogMetadata: metadata,
+      );
+      final grouped = raw.withAlternates([
+        const SourceReference(
+          sourceId: 'mornye:tidal-web',
+          trackId: 'tidal:123',
+          isrc: 'USAAA2400001',
+          catalogMetadata: metadata,
+        ),
+      ]);
+      final info = ValueNotifier<Map<String, SourcePlaybackInfo>>({});
+      final client = NavidromeClient(
+        serverUrl: 'https://library.example',
+        username: 'test',
+        password: 'test',
+      );
+      final playback = PlaybackService(
+        player: FakePlayer(),
+        sourceStreamUri: (_) => Uri.parse('http://127.0.0.1/synthetic'),
+        sourcePlaybackInfo: info,
+      );
+      addTearDown(() async {
+        final disposing = playback.dispose();
+        await tester.pump();
+        await disposing;
+        info.dispose();
+        client.close();
+      });
+      final song = Track(
+        id: 'external:soundcloud',
+        title: metadata.title,
+        artist: metadata.artist,
+        album: 'Album',
+        duration: const Duration(minutes: 2),
+        source: grouped,
+      );
+      await playback.playAlbum(client, [song], 0);
+      info.value = {
+        grouped.playbackSelectionKey: const SourcePlaybackInfo(
+          sourceId: 'mornye:tidal-web',
+          format: 'mp3',
+          bitRate: 320,
+        ),
+      };
+      info.value = {
+        ...info.value,
+        raw.playbackSelectionKey: const SourcePlaybackInfo(
+          sourceId: 'mornye:soundcloud',
+          format: 'mp3',
+          bitRate: 160,
+        ),
+      };
+      expect(
+        playback.mediaItem.value?.extras?['playbackSourceId'],
+        'mornye:tidal-web',
+      );
+      expect(
+        playback.mediaItem.value?.extras?['audioDetails'],
+        'Tidal · MP3 · 320 kbps',
+      );
+      await playback.pause();
+    },
+  );
+
   testWidgets('a pending Qobuz challenge does not block SoundCloud recovery', (
     tester,
   ) async {

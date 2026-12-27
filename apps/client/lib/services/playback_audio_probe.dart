@@ -81,7 +81,7 @@ class PlaybackAudioProbe {
     int? rate(Object? value) {
       final bps = int.tryParse('$value');
       if (bps == null || bps <= 0 || bps > 10000000) return null;
-      return (bps / 1000).round().clamp(1, 10000);
+      return bps;
     }
 
     final streamRate = rate(audio.single['bit_rate']);
@@ -95,13 +95,17 @@ class PlaybackAudioProbe {
     final containerRate = !hasVideo && container is Map
         ? rate(container['bit_rate'])
         : null;
+    final displayRate = streamRate ?? containerRate;
     final codec = audio.single['codec_name'];
     return SourcePlaybackInfo(
       sourceId: sourceId,
       format: format,
       codec: codec is String ? codec : null,
-      bitRate: streamRate ?? containerRate,
+      bitRate: displayRate == null
+          ? null
+          : (displayRate / 1000).round().clamp(1, 10000),
       bitRateEstimated: streamRate == null && containerRate != null,
+      streamBitRateBps: streamRate,
     );
   }
 }

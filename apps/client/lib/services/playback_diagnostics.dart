@@ -10,6 +10,7 @@ enum PlaybackStage {
   provider,
   transport,
   mediaProbe,
+  quality,
 }
 
 enum PlaybackOutcome { started, ready, failed, cancelled }
@@ -28,6 +29,10 @@ class PlaybackFailureFacts {
     : this._(const ['recording-choice-required'], const []);
   const PlaybackFailureFacts.incompleteProviderResponse()
     : this._(const ['incomplete-provider-response'], const []);
+  const PlaybackFailureFacts.qualityUnknown()
+    : this._(const ['quality-unknown'], const []);
+  const PlaybackFailureFacts.belowQualityTarget()
+    : this._(const ['below-target'], const []);
   final List<String> reasons;
   final List<int> httpStatuses;
 
@@ -225,7 +230,10 @@ class PlaybackDiagnostics {
 
   /// Session-local numbers allow comparing resolutions without exporting IDs.
   int recording(String sourceId, String privateTrackId) {
-    final key = jsonEncode([sourceId, privateTrackId]);
+    final mediaId = sourceId.startsWith('mornye:')
+        ? providerMediaId(sourceId.substring(7), privateTrackId)
+        : privateTrackId;
+    final key = jsonEncode([sourceId, mediaId]);
     final existing = _recordings[key];
     if (existing != null) return existing;
     if (_recordings.length >= 512) _recordings.remove(_recordings.keys.first);

@@ -35,12 +35,16 @@ links, account information and song identifiers out of the report.
 4. Search all sources for the same recording on two services. Check the
    grouped result, then compare a live recording, a remix and a cover.
    Verify that single-source results and repeats in a playlist stay intact.
-5. Set preferred streaming quality to 320 kbps or better. Pick an eligible
-   160 kbps SoundCloud recording with a verified higher-quality copy.
-   Check the provider and actual quality shown after playback starts.
-   Repeat with only the original available, with an ambiguous upload and
-   after reopening the app. Seek several times and check the recording
-   does not change during playback.
+5. Set **320 kbps or better**. Start a 160 kbps SoundCloud test recording.
+   When a grouped result adds a verified Tidal or Qobuz copy, tap the row
+   again. Check that the source count distinguishes audio and catalog-only
+   services. A matching prepared FLAC or ALAC should win even without a
+   reported bitrate. Check Now Playing, seek several times and confirm
+   the same file plays without another transfer. Repeat with measured
+   320 kbps audio, an ambiguous upload, a lower or unknown lossy bitrate
+   and a timeout. Confirm the original plays when no upgrade qualifies.
+   Check the quality events in Playback details. Try Next during file
+   preparation and confirm late results cannot change the new song.
 6. Try *Sewerslvt – inpeace* with sparse Spotify metadata. Check playback,
    a plausible recording choice or an explanation. Try Previous and Next
    while loading, during a failed attempt and after a choice is offered.

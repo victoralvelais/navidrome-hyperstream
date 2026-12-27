@@ -39,8 +39,9 @@ class MusicSources extends ChangeNotifier {
           final updated = Map<String, SourcePlaybackInfo>.of(
             playbackInfo.value,
           );
-          if (updated[track.identity]?.label == info.label) return;
-          updated[track.identity] = info;
+          final selection = track.playbackSelectionKey;
+          if (updated[selection]?.label == info.label) return;
+          updated[selection] = info;
           if (updated.length > 512) updated.remove(updated.keys.first);
           playbackInfo.value = Map.unmodifiable(updated);
         },

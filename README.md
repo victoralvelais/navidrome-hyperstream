@@ -18,8 +18,13 @@ Qobuz, Tidal, Amazon Music and Deezer. All seven remote providers install
 compatible stable minor and patch updates automatically. Only major upgrades
 await review. Existing installations keep their provider identities.
 New secure installations can share verification when the gateway allows it.
-Check the tag and local release record for delivery status.
-The previous delivery was 0.71.1 build 106.
+The previous delivery was 0.72.0 build 107.
+
+**0.72.1** checks the audio prepared by Tidal and Qobuz before playback.
+Grouped search results distinguish catalog entries from audio sources.
+Verify that a matching FLAC wins at 320 kbps or better and that SoundCloud
+still plays when no upgrade is confirmed. The release tag and local record
+identify the verified build.
 
 On iPhone, check upgrade settings, shared verification, search groups and
 fallback. Amazon Music and Deezer now supply catalog matches for playback

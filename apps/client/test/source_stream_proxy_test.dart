@@ -106,6 +106,106 @@ void main() {
     );
   });
 
+  test(
+    'grouping a playing track gives it a separate stream and camera source',
+    () async {
+      sources.extensions = [
+        ...sources.extensions,
+        MornyeExtension({
+          'id': 'soundcloud',
+          'display_name': 'SoundCloud',
+          'version': '1.0.0',
+          'download_url': 'https://example.test/package',
+          'sha256': 'test',
+          'audio': true,
+          'installed': true,
+          'enabled': true,
+        }),
+      ];
+      const metadata = (
+        title: 'Test Recording',
+        artist: 'Test Artist',
+        durationMs: 120000,
+      );
+      const raw = SourceReference(
+        sourceId: 'mornye:soundcloud',
+        trackId: 'test-primary',
+        isrc: 'USAAA2400001',
+        catalogMetadata: metadata,
+      );
+      const alternate = SourceReference(
+        sourceId: 'mornye:tidal-web',
+        trackId: 'test-alternate',
+        isrc: 'USAAA2400001',
+        catalogMetadata: metadata,
+      );
+      final grouped = raw.withAlternates([alternate]);
+      final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => upstream.close(force: true));
+      upstream.listen((request) async {
+        final bytes = request.uri.path == '/alternate' ? [4, 5, 6] : [1, 2, 3];
+        final partial = request.headers.value('Range') == 'bytes=1-2';
+        if (partial) {
+          request.response.statusCode = HttpStatus.partialContent;
+          request.response.headers.set('Content-Range', 'bytes 1-2/3');
+        }
+        if (request.method == 'GET') {
+          request.response.add(partial ? bytes.sublist(1) : bytes);
+        }
+        await request.response.close();
+      });
+      final resolved = <SourceReference>[];
+      final reported = <SourcePlaybackInfo>[];
+      final proxy = SourceStreamProxy(
+        sources,
+        resolve: (reference) async {
+          resolved.add(reference);
+          final hasAlternate = reference.alternates.contains(alternate);
+          final path = hasAlternate ? 'alternate' : 'primary';
+          return SourceStreamMedia(
+            uri: Uri.parse('http://127.0.0.1:${upstream.port}/$path'),
+            sourceId: hasAlternate ? alternate.sourceId : raw.sourceId,
+            bitRate: hasAlternate ? 320 : 160,
+          );
+        },
+        onMedia: (_, info) => reported.add(info),
+      );
+      addTearDown(proxy.close);
+      await proxy.start();
+
+      const camera = {'X-Hyperstream-Camera-Source': '1'};
+      final rawUrl = proxy.uri(raw);
+      expect((await http.get(rawUrl)).bodyBytes, [1, 2, 3]);
+      expect(reported.last.bitRate, 160);
+
+      final groupedUrl = proxy.uri(grouped);
+      expect(groupedUrl.path, isNot(rawUrl.path));
+      expect(groupedUrl.toString(), isNot(contains(alternate.trackId)));
+      expect(rawUrl.toString(), isNot(contains(raw.trackId)));
+      expect((await http.get(groupedUrl, headers: camera)).statusCode, 503);
+      expect((await http.head(groupedUrl)).statusCode, 200);
+      expect((await http.get(groupedUrl)).bodyBytes, [4, 5, 6]);
+      expect(reported.last.sourceId, alternate.sourceId);
+      expect(reported.last.bitRate, 320);
+
+      final equivalentUrl = proxy.uri(raw.withAlternates([alternate]));
+      expect(equivalentUrl.path, groupedUrl.path);
+      expect((await http.get(equivalentUrl)).bodyBytes, [4, 5, 6]);
+
+      final seek = await http.get(rawUrl, headers: {'Range': 'bytes=1-2'});
+      expect(seek.statusCode, 206);
+      expect(seek.headers['content-range'], 'bytes 1-2/3');
+      expect(seek.bodyBytes, [2, 3]);
+      expect((await http.get(rawUrl, headers: camera)).bodyBytes, [1, 2, 3]);
+      expect((await http.get(groupedUrl, headers: camera)).bodyBytes, [
+        4,
+        5,
+        6,
+      ]);
+      expect(resolved.map((reference) => reference.alternates.length), [0, 1]);
+    },
+  );
+
   test('camera retains the played stream across source revisions', () async {
     final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => upstream.close(force: true));

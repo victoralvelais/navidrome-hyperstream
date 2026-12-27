@@ -9,6 +9,7 @@ import 'external_sources.dart';
 import 'music_link.dart';
 import 'music_provider.dart';
 import 'source_stream_proxy.dart';
+import 'playback_audio_probe.dart';
 import 'remote_transfer_background.dart';
 import 'source_audio_preparation.dart';
 import 'playback_diagnostics.dart';
@@ -512,10 +513,17 @@ String audioMime(String file) => switch (file.toLowerCase().split('.').last) {
 };
 
 class PreparedSourceAudio {
-  PreparedSourceAudio(this.file, this.directory, {this.sourceId});
+  PreparedSourceAudio(
+    this.file,
+    this.directory, {
+    this.sourceId,
+    this.wasTranscoded = false,
+  });
   final File file;
   final Directory directory;
   final String? sourceId;
+  final bool wasTranscoded;
+  SourcePlaybackInfo? playbackInfo;
   Future<void> dispose() async {
     if (await directory.exists()) await directory.delete(recursive: true);
   }
@@ -528,6 +536,11 @@ CatalogMetadata _providerRecordingMetadata(Map raw) => (
   durationMs:
       _integer(raw['duration_ms']) ?? ((_integer(raw['duration']) ?? 0) * 1000),
 );
+
+bool _sameProviderRecording(String provider, Object? actual, String expected) =>
+    (actual is String || actual is int) &&
+    providerMediaId(provider, actual.toString()) ==
+        providerMediaId(provider, expected);
 
 enum _PlaybackProviderFailureKind {
   tidalResolve,
@@ -553,8 +566,10 @@ class MornyeAcquisition {
   MornyeAcquisition(
     this.sources, {
     this.playbackBudget = const Duration(seconds: 60),
+    this.probeAudio = PlaybackAudioProbe.read,
   });
   final Duration playbackBudget;
+  final Future<SourcePlaybackInfo?> Function(File, String) probeAudio;
   final MornyeSources sources;
 
   Future<(String, String)> match(
@@ -652,7 +667,7 @@ class MornyeAcquisition {
         'args': [track.trackId],
       }, abort: abort);
       if (detail is Map &&
-          detail['id']?.toString() == track.trackId &&
+          _sameProviderRecording(catalog, detail['id'], track.trackId) &&
           detail['available'] != false &&
           detail['is_playable'] != false) {
         final actual = _providerRecordingMetadata(detail);
@@ -793,7 +808,11 @@ class MornyeAcquisition {
           candidate['is_playable'] == false ||
           recordingCode(candidate['isrc']) != original['isrc'] ||
           (candidate['id'] != null &&
-              candidate['id'].toString() != matched.toString()) ||
+              !_sameProviderRecording(
+                audio,
+                candidate['id'],
+                matched.toString(),
+              )) ||
           (verifyMetadata != null &&
               !sameCatalogRecording(
                 verifyMetadata,
@@ -833,7 +852,12 @@ class MornyeAcquisition {
     SourceReference track,
     Future<void> abort,
   ) async {
-    return playback(track, abort).next((result, _, _) async => result);
+    return MornyePlaybackSession._(
+      this,
+      track,
+      abort,
+      allowQualityPreparation: false,
+    ).next((result, _, _) async => result);
   }
 
   MornyePlaybackSession playback(SourceReference track, Future<void> abort) =>
@@ -850,7 +874,7 @@ class MornyeAcquisition {
         'id': id,
         'method': 'hyperstreamResolve',
         'args': [
-          trackId,
+          providerMediaId(id, trackId),
           id == 'soundcloud'
               ? 'aac_160'
               : id == 'ytmusic-spotiflac'
@@ -932,7 +956,7 @@ class MornyeAcquisition {
         'method': 'hyperstreamDownload',
         'directory': directory.path,
         'args': [
-          trackId,
+          providerMediaId(id, trackId),
           id == 'soundcloud'
               ? 'aac_160'
               : id == 'ytmusic-spotiflac'
@@ -964,7 +988,12 @@ class MornyeAcquisition {
       if (cancelled) {
         throw const SourceException('Playback cancelled.', retryable: false);
       }
-      return PreparedSourceAudio(playable, directory, sourceId: 'mornye:$id');
+      return PreparedSourceAudio(
+        playable,
+        directory,
+        sourceId: 'mornye:$id',
+        wasTranscoded: playable.path != file.path,
+      );
     } on Object catch (error) {
       if (await directory.exists()) await directory.delete(recursive: true);
       final facts = error is SourceException ? error.facts : null;
@@ -1039,7 +1068,12 @@ class _PlaybackSourceCooldowns {
 /// A playback attempt keeps its catalog identity and advances through enabled
 /// audio sources before the proxy starts serving bytes from a recording.
 class MornyePlaybackSession {
-  MornyePlaybackSession._(this._acquisition, this._track, Future<void> abort) {
+  MornyePlaybackSession._(
+    this._acquisition,
+    this._track,
+    Future<void> abort, {
+    this._allowQualityPreparation = true,
+  }) {
     // The proxy's shutdown future may outlive many evicted recordings.
     final session = WeakReference(this);
     unawaited(abort.then((_) => session.target?._cancel()));
@@ -1047,6 +1081,7 @@ class MornyePlaybackSession {
 
   final MornyeAcquisition _acquisition;
   final SourceReference _track;
+  final bool _allowQualityPreparation;
   static const _cancelledError = SourceException(
     'Playback cancelled.',
     retryable: false,
@@ -1255,46 +1290,27 @@ class MornyePlaybackSession {
     }
     if (!_checkedQuality && _canSeekQuality && previousFailure == null) {
       _checkedQuality = true;
-      Map? catalogFacts = _metadata;
-      if (_catalog == 'soundcloud' && recordingCode(_track.isrc) == null) {
-        try {
-          final detail = await _run(
-            const Duration(seconds: 2),
-            (op) => _sources.execute({
-              'op': 'call',
-              'id': _catalog,
-              'method': 'getTrack',
-              'args': [_track.trackId],
-            }, abort: op.abort.future),
-          );
-          if (detail is Map) catalogFacts = detail;
-        } on SourceException {
-          if (_cancelled) throw _cancelledError;
-        }
-      }
-      if (catalogFacts?['available'] == false ||
-          catalogFacts?['is_playable'] == false) {
-        throw const SourceException(
-          'This recording is unavailable from its source.',
-          retryable: false,
-        );
-      }
-      final code = recordingCode(catalogFacts?['isrc'] ?? _track.isrc);
-      final original =
-          _track.catalogMetadata ??
-          (
-            title:
-                _optionalString(
-                  catalogFacts?['name'] ?? catalogFacts?['title'],
-                ) ??
-                '',
-            artist:
-                _optionalString(
-                  catalogFacts?['artists'] ?? catalogFacts?['artist'],
-                ) ??
-                '',
-            durationMs: _integer(catalogFacts?['duration_ms']) ?? 0,
-          );
+      const maxReserve = Duration(seconds: 6);
+      final halfBudget = remainingBudget ~/ 2;
+      final fallbackReserve = halfBudget < maxReserve ? halfBudget : maxReserve;
+      final metadataTime = Stopwatch()..start();
+      final (code, original) = await _qualityIdentity(
+        remainingBudget - fallbackReserve,
+      );
+      metadataTime.stop();
+      // Candidate IDs restored from a queue may lack duration. The provider's
+      // track facts below still verify every alternate before resolving audio.
+      final scoutKnown = {
+        ...known,
+        if (_catalog == 'soundcloud' && code != null)
+          for (final ref in _track.alternates)
+            if (ref.available &&
+                ref.trackId.trim().isNotEmpty &&
+                ref.sourceId != _track.sourceId &&
+                ref.sourceId.startsWith('mornye:') &&
+                recordingCode(ref.isrc) == code)
+              ref.sourceId.substring(7): ref.trackId,
+      };
       if (code != null && sameCatalogRecording(original, original)) {
         final enabled = _audioProviders().toSet();
         final candidates = <String>{
@@ -1302,25 +1318,39 @@ class MornyePlaybackSession {
               !_isSpotify &&
               enabled.contains(_catalog))
             _catalog,
-          ...known.keys.where(enabled.contains),
+          ...scoutKnown.keys.where(enabled.contains),
           ...enabled.where(_signedGatewayAudio.contains),
         }.where(_isEligible).toList();
+        final quality = _sources.streamingQuality;
+        final preferLossless =
+            quality == StreamingQuality.veryHigh ||
+            quality == StreamingQuality.lossless;
         final ordered = {
           if (_cooldowns.gatewayCoolingDown)
-            ...candidates.where((id) => !_signedGatewayAudio.contains(id)),
+            ...candidates.where((id) => !_signedGatewayAudio.contains(id))
+          else if (preferLossless) ...[
+            if (candidates.contains(_catalog)) _catalog,
+            ...candidates.where(
+              (id) =>
+                  const {'tidal-web', 'qobuz-web'}.contains(id) &&
+                  scoutKnown.containsKey(id),
+            ),
+          ],
           ...candidates,
         }.take(3);
-        final deadline = remainingBudget - const Duration(seconds: 6);
+        const metadataBudget = Duration(seconds: 6);
+        final stagingTime = Stopwatch();
         for (final id in ordered) {
           if (!_isEligible(id)) continue;
-          final left = remainingBudget - deadline;
           final limit = [
-            left,
+            metadataBudget - metadataTime.elapsed,
+            remainingBudget - fallbackReserve,
             remainingBudget ~/ 3,
             const Duration(seconds: 3),
           ].reduce((a, b) => a < b ? a : b);
           if (limit <= Duration.zero) break;
           try {
+            metadataTime.start();
             final result = await _run(limit, (op) async {
               if (id == _catalog) {
                 final resolved = await _acquisition._resolveMatched(
@@ -1329,13 +1359,9 @@ class MornyePlaybackSession {
                   op.abort.future,
                 );
                 op.check();
-                if (!_isEligible(id) ||
-                    !_sources.streamingQuality.accepts(resolved)) {
-                  return null;
-                }
                 return (_track.trackId, resolved);
               }
-              String? recording = known[id];
+              String? recording = scoutKnown[id];
               if (recording == null) {
                 final found = await _sources.execute({
                   'op': 'call',
@@ -1365,6 +1391,8 @@ class MornyePlaybackSession {
               if (facts is! Map ||
                   facts['available'] == false ||
                   facts['is_playable'] == false ||
+                  (facts['id'] != null &&
+                      !_sameProviderRecording(id, facts['id'], recording)) ||
                   recordingCode(_optionalString(facts['isrc'])) != code ||
                   !sameCatalogRecording(
                     original,
@@ -1378,23 +1406,69 @@ class MornyePlaybackSession {
                 op.abort.future,
               );
               op.check();
-              if (!_isEligible(id) ||
-                  !_sources.has(_catalog) ||
-                  !_sources.streamingQuality.accepts(resolved)) {
-                return null;
-              }
               return (recording, resolved);
-            });
-            if (result == null) continue;
-            final value = await _useCandidate(
-              id,
-              result.$1,
-              _candidateBudget(reserveForOthers: true),
-              use,
-              resolvedAudio: result.$2,
-            );
-            _tried.add(id);
-            return value;
+            }).whenComplete(metadataTime.stop);
+            if (result == null) {
+              _recordQuality(
+                id,
+                facts: const PlaybackFailureFacts.noMatchingRecording(),
+              );
+              continue;
+            }
+            if (!_canSeekQuality ||
+                !_isEligible(id) ||
+                !_sources.has(_catalog)) {
+              continue;
+            }
+            final (recording, resolved) = result;
+            PreparedSourceAudio? staged;
+            var consumed = false;
+            var used = false;
+            try {
+              if (resolved['prepare'] == true) {
+                if (!_allowQualityPreparation) continue;
+                final stagingLimit = [
+                  remainingBudget - fallbackReserve,
+                  const Duration(seconds: 12) - stagingTime.elapsed,
+                ].reduce((a, b) => a < b ? a : b);
+                if (stagingLimit <= Duration.zero) continue;
+                stagingTime.start();
+                try {
+                  staged = await _stageQuality(id, recording, stagingLimit);
+                } finally {
+                  stagingTime.stop();
+                }
+                if (staged == null ||
+                    !_isEligible(id) ||
+                    !_sources.has(_catalog)) {
+                  continue;
+                }
+              } else if (!_sources.streamingQuality.accepts(resolved)) {
+                final rate = resolved['bitrate_kbps'];
+                _recordQuality(
+                  id,
+                  facts: rate is num && rate > 0 && rate <= 10000
+                      ? const PlaybackFailureFacts.belowQualityTarget()
+                      : const PlaybackFailureFacts.qualityUnknown(),
+                );
+                continue;
+              }
+              final value = await _useCandidate(
+                id,
+                recording,
+                _candidateBudget(reserveForOthers: true),
+                use,
+                resolvedAudio: resolved,
+                preparedAudio: staged,
+                onPreparedUsed: () => consumed = true,
+              );
+              used = true;
+              _recordQuality(id);
+              _tried.add(id);
+              return value;
+            } finally {
+              if (!used || !consumed) await staged?.dispose();
+            }
           } on SourceException catch (error) {
             if (_cancelled) throw _cancelledError;
             if (_needsIdentityRecovery(id, error)) {
@@ -1422,6 +1496,7 @@ class MornyePlaybackSession {
                 error.retryable &&
                 error.facts?.reasons.length == 1 &&
                 error.facts?.reasons.single == 'timeout') {
+              _recordQuality(id, facts: PlaybackFailureFacts.read('timeout'));
               continue;
             }
             if (id != _catalog || error.facts?.sourceCooldown != null) {
@@ -1435,6 +1510,11 @@ class MornyePlaybackSession {
             _afterProviderFailure(id, error, search: false);
           }
         }
+      } else {
+        _recordQuality(
+          _catalog,
+          facts: const PlaybackFailureFacts.insufficientRecordingMetadata(),
+        );
       }
     }
     while (true) {
@@ -1592,6 +1672,129 @@ class MornyePlaybackSession {
     );
   }
 
+  Future<(String?, CatalogMetadata)> _qualityIdentity(Duration budget) async {
+    final code = recordingCode(_metadata?['isrc'] ?? _track.isrc);
+    final metadata =
+        _track.catalogMetadata ??
+        _providerRecordingMetadata(_metadata ?? const {});
+    if (_catalog != 'soundcloud' || (code != null && metadata.durationMs > 0)) {
+      return (code, metadata);
+    }
+    if (budget <= Duration.zero) return (code, metadata);
+    const maxLookup = Duration(seconds: 2);
+    Object? detail;
+    try {
+      detail = await _run(
+        budget < maxLookup ? budget : maxLookup,
+        (op) => _sources.execute({
+          'op': 'call',
+          'id': _catalog,
+          'method': 'getTrack',
+          'args': [_track.trackId],
+        }, abort: op.abort.future),
+      );
+    } on SourceException catch (error) {
+      if (_cancelled) throw _cancelledError;
+      if (error is ProviderVerificationRequired ||
+          error.skipFallback ||
+          error.failureOrigin == AvailabilityFailureOrigin.sessionPreflight) {
+        rethrow;
+      }
+    }
+    if (detail is! Map || detail['id']?.toString() != _track.trackId) {
+      return (code, metadata);
+    }
+    if (detail['available'] == false || detail['is_playable'] == false) {
+      throw const SourceException(
+        'This recording is unavailable from its source.',
+        retryable: false,
+      );
+    }
+    final current = _providerRecordingMetadata(detail);
+    final detailCode = recordingCode(detail['isrc']);
+    final original = (
+      title: metadata.title,
+      artist: metadata.artist,
+      durationMs: metadata.durationMs > 0
+          ? metadata.durationMs
+          : current.durationMs,
+    );
+    if ((code != null && detailCode != null && code != detailCode) ||
+        !sameCatalogRecording(original, current)) {
+      return (code, metadata);
+    }
+    return (detailCode ?? code, original);
+  }
+
+  void _recordQuality(String id, {PlaybackFailureFacts? facts}) {
+    _sources.diagnostics.record(
+      stage: PlaybackStage.quality,
+      outcome: facts == null ? PlaybackOutcome.ready : PlaybackOutcome.failed,
+      sourceId: 'mornye:$id',
+      facts: facts,
+    );
+  }
+
+  Future<PreparedSourceAudio?> _stageQuality(
+    String id,
+    String recording,
+    Duration limit,
+  ) => _run(limit, (op) async {
+    PreparedSourceAudio? audio;
+    var keep = false;
+    try {
+      audio = await _acquisition._downloadMatched(
+        id,
+        recording,
+        op.abort.future,
+        forPlayback: true,
+      );
+      op.check();
+      SourcePlaybackInfo? info;
+      if (!audio.wasTranscoded) {
+        try {
+          info = await Future.any([
+            _acquisition.probeAudio(audio.file, 'mornye:$id'),
+            op.abort.future.then<SourcePlaybackInfo?>((_) => null),
+          ]);
+        } on Object {
+          // Probe metadata is optional.
+        }
+      }
+      op.check();
+      final codec = info?.codec?.toLowerCase();
+      final streamRate = info?.streamBitRateBps;
+      final measuredRate = streamRate == null
+          ? info?.bitRate
+          : streamRate / 1000;
+      final rate = info?.bitRateEstimated == false ? measuredRate : null;
+      final lossless = codec == 'flac' || codec == 'alac';
+      if (!lossless &&
+          (codec == null || rate == null || rate <= 0 || rate > 10000)) {
+        _recordQuality(id, facts: const PlaybackFailureFacts.qualityUnknown());
+        return null;
+      }
+      final quality = _sources.streamingQuality;
+      if (quality == StreamingQuality.auto) return null;
+      if (!quality.accepts({'codec': codec, 'bitrate_kbps': rate})) {
+        _recordQuality(
+          id,
+          facts: const PlaybackFailureFacts.belowQualityTarget(),
+        );
+        return null;
+      }
+      audio.playbackInfo = info;
+      keep = true;
+      return audio;
+    } on FileSystemException {
+      op.check();
+      _recordQuality(id, facts: const PlaybackFailureFacts.qualityUnknown());
+      return null;
+    } finally {
+      if (!keep) await audio?.dispose();
+    }
+  });
+
   bool _isDirectRecovery(String id, SourceException error) =>
       id == _catalog &&
       error is _PlaybackProviderFailure &&
@@ -1653,7 +1856,7 @@ class MornyePlaybackSession {
                   durationMs: details.durationMs,
                 )
               : metadata;
-          if ((detailId == _track.trackId ||
+          if ((_sameProviderRecording(id, detailId, _track.trackId) ||
                   (detailId == null && !missingDuration)) &&
               sameCatalogRecording(original, details)) {
             code = recordingCode(detail['isrc']);
@@ -1766,6 +1969,8 @@ class MornyePlaybackSession {
     Duration? limit,
     UseMornyePlayback<T> use, {
     Map<String, dynamic>? resolvedAudio,
+    PreparedSourceAudio? preparedAudio,
+    void Function()? onPreparedUsed,
   }) async {
     final spent = Stopwatch()..start();
     late String recording;
@@ -1805,7 +2010,14 @@ class MornyePlaybackSession {
             ._downloadMatched(id, recording, abort, forPlayback: true);
         Future<PreparedSourceAudio> prepare() {
           op.check();
-          if (_active.contains(op)) return download(op.abort.future);
+          if (_active.contains(op)) {
+            if (preparedAudio != null) {
+              onPreparedUsed?.call();
+              return Future.value(preparedAudio);
+            }
+            return download(op.abort.future);
+          }
+          if (preparedAudio != null) throw _cancelledError;
           // A direct stream can request temporary file preparation later.
           var share = limit == null ? null : limit - spent.elapsed;
           if (share != null && remainingBudget < share) share = remainingBudget;

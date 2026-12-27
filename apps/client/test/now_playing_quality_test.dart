@@ -84,7 +84,7 @@ void main() {
     expect(find.textContaining('kbps'), findsNothing);
 
     sourceInfo.value = {
-      external.source!.identity: const SourcePlaybackInfo(
+      external.source!.playbackSelectionKey: const SourcePlaybackInfo(
         sourceId: 'mornye:qobuz-web',
         format: 'm4a',
         codec: 'aac',

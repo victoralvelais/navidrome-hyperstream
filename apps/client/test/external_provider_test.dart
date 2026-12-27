@@ -10,6 +10,7 @@ import 'package:hyperstream_client/models/source_reference.dart';
 import 'package:hyperstream_client/services/external_provider.dart';
 import 'package:hyperstream_client/services/external_sources.dart';
 import 'package:hyperstream_client/services/music_provider.dart';
+import 'package:hyperstream_client/services/playback_audio_probe.dart';
 import 'package:hyperstream_client/services/playback_diagnostics.dart';
 import 'package:hyperstream_client/services/source_stream_proxy.dart';
 import 'package:external_host/external_host.dart';
@@ -761,6 +762,493 @@ void main() {
     );
   }
 
+  const qualityCode = 'USABC2200123';
+  final groupedProviders = [
+    'soundcloud',
+    'amazon',
+    'spotify-web',
+    'ytmusic-spotiflac',
+    'tidal-web',
+  ];
+  SourceReference groupedQualityRecording({int durationMs = 120000}) =>
+      SourceReference.fromJson(
+        {
+          'sourceId': 'mornye:soundcloud',
+          'trackId': 'private-soundcloud-recording',
+          'isrc': qualityCode,
+          'alternateRecordings': [
+            for (final id in groupedProviders.skip(1))
+              {'sourceId': 'mornye:$id', 'trackId': 'private-$id-recording'},
+          ],
+        },
+        catalogMetadata: (
+          title: 'Synthetic Song',
+          artist: 'Synthetic Artist',
+          durationMs: durationMs,
+        ),
+      );
+
+  Map<String, Object> qualityTrackDetails(
+    String id, {
+    String? overrideId,
+    String? title,
+    String? code,
+  }) => {
+    'id': overrideId ?? 'private-$id-recording',
+    'isrc': code ?? qualityCode,
+    'name': title ?? 'Synthetic Song',
+    'artists': 'Synthetic Artist',
+    'duration_ms': 120000,
+  };
+
+  for (final outcome in [
+    'lossless',
+    'measured',
+    'exact-threshold',
+    'rounds-to-threshold',
+    'below',
+    'estimated',
+    'unknown',
+    'probe-error',
+    'failure',
+    'auto',
+    'missing-duration',
+    'wrong-id',
+    'wrong-version',
+    'wrong-isrc',
+    'delayed',
+    'alac-low-rate',
+  ]) {
+    test(
+      'five-source grouped 320 playback verifies managed audio: $outcome',
+      () async {
+        sources.extensions = [
+          for (final id in groupedProviders)
+            MornyeExtension(
+              extension(
+                id,
+                audio: !const {'amazon', 'spotify-web'}.contains(id),
+              ),
+            ),
+        ];
+        await sources.choose(
+          quality: outcome == 'auto'
+              ? StreamingQuality.auto
+              : StreamingQuality.veryHigh,
+        );
+        final refillDuration = {
+          'missing-duration',
+          'wrong-id',
+          'wrong-version',
+          'wrong-isrc',
+        }.contains(outcome);
+        final track = groupedQualityRecording(
+          durationMs: refillDuration ? 0 : 120000,
+        );
+        final upgrade = {
+          'lossless',
+          'measured',
+          'exact-threshold',
+          'missing-duration',
+          'delayed',
+          'alac-low-rate',
+        }.contains(outcome);
+        final rejectsIdentity = {
+          'wrong-id',
+          'wrong-version',
+          'wrong-isrc',
+        }.contains(outcome);
+        var downloads = 0;
+        var probes = 0;
+        var originalDetails = 0;
+        Directory? staged;
+        operation = (request) async {
+          final id = request['id'] as String?;
+          switch (request['method']) {
+            case 'getTrack':
+              if (id == 'soundcloud') {
+                originalDetails++;
+                return qualityTrackDetails(
+                  id!,
+                  overrideId: outcome == 'wrong-id'
+                      ? 'different-recording'
+                      : null,
+                  title: outcome == 'wrong-version'
+                      ? 'Synthetic Song (Live)'
+                      : null,
+                  code: outcome == 'wrong-isrc' ? 'USABC2200124' : null,
+                );
+              }
+              return qualityTrackDetails(id!);
+            case 'hyperstreamResolve':
+              if (id == 'ytmusic-spotiflac' && upgrade) {
+                fail(
+                  'The verified known Tidal recording should be staged before YouTube.',
+                );
+              }
+              if (id == 'tidal-web') return {'prepare': true};
+              return {
+                'url': 'https://media.example.test/original',
+                'format': 'aac',
+                'bitrate_kbps': id == 'soundcloud' ? 160 : 128,
+              };
+            case 'hyperstreamDownload':
+              expect(id, 'tidal-web');
+              expect(request['args'][0], 'private-tidal-web-recording');
+              downloads++;
+              staged = Directory(request['directory'] as String);
+              if (outcome == 'failure') {
+                throw MornyeHostException('HTTP 503 private-provider-details');
+              }
+              final audio = await File('${staged!.path}/synthetic.flac')
+                  .writeAsBytes([1, 2, 3]);
+              return {'success': true, 'file_path': audio.path};
+          }
+          return null;
+        };
+        Future<SourcePlaybackInfo?> probe(File file, String id) async {
+          probes++;
+          expect(await file.readAsBytes(), [1, 2, 3]);
+          expect(id, 'mornye:tidal-web');
+          if (outcome == 'probe-error') {
+            throw const FormatException('synthetic-probe-secret');
+          }
+          if (outcome == 'delayed') {
+            await Future<void>.delayed(const Duration(milliseconds: 6500));
+          }
+          if (outcome == 'exact-threshold' ||
+              outcome == 'rounds-to-threshold') {
+            final measured = PlaybackAudioProbe.parse({
+              'streams': [
+                {
+                  'codec_type': 'audio',
+                  'codec_name': 'aac',
+                  'bit_rate': outcome == 'exact-threshold'
+                      ? '320000'
+                      : '319999',
+                },
+              ],
+            }, id);
+            expect(measured?.bitRate, 320);
+            return measured;
+          }
+          return switch (outcome) {
+            'lossless' ||
+            'missing-duration' ||
+            'delayed' => SourcePlaybackInfo(sourceId: id, codec: 'flac'),
+            'measured' => SourcePlaybackInfo(
+              sourceId: id,
+              codec: 'aac',
+              bitRate: 320,
+            ),
+            'alac-low-rate' => SourcePlaybackInfo(
+              sourceId: id,
+              codec: 'alac',
+              bitRate: 180,
+            ),
+            'below' => SourcePlaybackInfo(
+              sourceId: id,
+              codec: 'aac',
+              bitRate: 319,
+            ),
+            'estimated' => SourcePlaybackInfo(
+              sourceId: id,
+              codec: 'aac',
+              bitRate: 360,
+              bitRateEstimated: true,
+            ),
+            _ => SourcePlaybackInfo(sourceId: id, format: 'flac'),
+          };
+        }
+
+        if (upgrade) {
+          final published = <SourcePlaybackInfo>[];
+          final qualityProxy = SourceStreamProxy(
+            sources,
+            probeAudio: probe,
+            onMedia: (_, info) => published.add(info),
+          );
+          addTearDown(qualityProxy.close);
+          await qualityProxy.start();
+          final url = qualityProxy.uri(track);
+          expect((await http.get(url)).bodyBytes, [1, 2, 3]);
+          final seek = await http.get(url, headers: {'Range': 'bytes=1-2'});
+          expect(seek.statusCode, 206);
+          expect(seek.bodyBytes, [2, 3]);
+          expect(published.first.sourceId, 'mornye:tidal-web');
+          expect(published.first.codec, switch (outcome) {
+            'measured' || 'exact-threshold' => 'aac',
+            'alac-low-rate' => 'alac',
+            _ => 'flac',
+          });
+          expect(published.first.bitRate, switch (outcome) {
+            'measured' || 'exact-threshold' => 320,
+            'alac-low-rate' => 180,
+            _ => null,
+          });
+          await qualityProxy.close();
+        } else {
+          final session = MornyeAcquisition(
+            sources,
+            probeAudio: probe,
+          ).playback(track, Completer<void>().future);
+          final selected = await session.next((result, prepare, _) async {
+            expect(result['prepare'], isNot(true));
+            return result;
+          });
+          expect(selected['sourceId'], 'mornye:soundcloud');
+          expect(selected['bitrate_kbps'], 160);
+        }
+        expect(originalDetails, refillDuration ? 1 : 0);
+        final managedAttempt = outcome != 'auto' && !rejectsIdentity;
+        expect(downloads, managedAttempt ? 1 : 0);
+        expect(probes, managedAttempt && outcome != 'failure' ? 1 : 0);
+        if (staged != null) expect(await staged!.exists(), false);
+        final report = sources.diagnostics.report();
+        expect(report, isNot(contains('private-')));
+        expect(report, isNot(contains('synthetic-probe-secret')));
+        if (staged != null) expect(report, isNot(contains(staged!.path)));
+        if (outcome == 'below' || outcome == 'rounds-to-threshold') {
+          expect(report, contains('below-target'));
+        }
+        if (outcome == 'estimated' || outcome == 'unknown') {
+          expect(report, contains('quality-unknown'));
+        }
+        if (rejectsIdentity) {
+          expect(report, contains('insufficient-recording-metadata'));
+        }
+        if (upgrade) {
+          final Map<String, dynamic> diagnostics = jsonDecode(report);
+          expect(
+            diagnostics['events'],
+            contains(containsPair('stage', 'quality')),
+          );
+        }
+      },
+    );
+  }
+
+  test(
+    'a sparse same-ID unavailable SoundCloud detail stops quality playback',
+    () async {
+      await sources.choose(quality: StreamingQuality.veryHigh);
+      final track = groupedQualityRecording(durationMs: 0);
+      operation = (request) async {
+        expect(request['id'], 'soundcloud');
+        expect(request['method'], 'getTrack');
+        return {'id': track.trackId, 'available': false};
+      };
+      final session = MornyeAcquisition(sources)
+          .playback(track, Completer<void>().future);
+      await expectLater(
+        session.next(
+          (_, _, _) async => fail('The unavailable recording cannot play.'),
+        ),
+        throwsA(isA<SourceException>()),
+      );
+    },
+  );
+
+  test('cancelling the staged local probe discards its file and ignores a late result', () async {
+    await sources.choose(quality: StreamingQuality.veryHigh);
+    final started = Completer<File>();
+    final probe = Completer<SourcePlaybackInfo?>();
+    final abort = Completer<void>();
+    final track = groupedQualityRecording();
+    operation = (request) async {
+      if (request['method'] == 'getTrack') {
+        return qualityTrackDetails(request['id'] as String);
+      }
+      if (request['method'] == 'hyperstreamResolve') return {'prepare': true};
+      if (request['method'] == 'hyperstreamDownload') {
+        final file = await File('${request['directory']}/audio.flac')
+            .writeAsBytes([4, 5]);
+        return {'success': true, 'file_path': file.path};
+      }
+      return null;
+    };
+    final session = MornyeAcquisition(
+      sources,
+      probeAudio: (file, _) {
+        started.complete(file);
+        return probe.future;
+      },
+    ).playback(track, abort.future);
+    final assertion = expectLater(
+      session.next((_, prepare, _) => prepare()),
+      throwsA(isA<SourceException>()),
+    );
+    final file = await started.future;
+    abort.complete();
+    await assertion;
+    for (var i = 0; i < 20 && await file.parent.exists(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(await file.parent.exists(), false);
+    probe.complete(
+      const SourcePlaybackInfo(sourceId: 'mornye:tidal-web', codec: 'flac'),
+    );
+    expect(sources.diagnostics.report(), isNot(contains('"stage": "quality"')));
+  });
+
+  test(
+    'a short staged playback timeout keeps time for the original source',
+    () async {
+      await sources.choose(quality: StreamingQuality.veryHigh);
+      final track = groupedQualityRecording();
+      final probe = Completer<SourcePlaybackInfo?>();
+      Directory? staged;
+      operation = (request) async {
+        if (request['method'] == 'getTrack') {
+          return qualityTrackDetails(request['id'] as String);
+        }
+        if (request['method'] == 'hyperstreamResolve') {
+          return request['id'] == 'tidal-web'
+              ? {'prepare': true}
+              : {
+                  'url': 'https://media.example.test/original',
+                  'bitrate_kbps': 160,
+                };
+        }
+        if (request['method'] == 'hyperstreamDownload') {
+          staged = Directory(request['directory'] as String);
+          final file = await File('${staged!.path}/audio.flac')
+              .writeAsBytes([4, 5]);
+          return {'success': true, 'file_path': file.path};
+        }
+        return null;
+      };
+      final session = MornyeAcquisition(
+        sources,
+        playbackBudget: const Duration(milliseconds: 900),
+        probeAudio: (_, _) => probe.future,
+      ).playback(track, Completer<void>().future);
+      final result = await session.next((result, _, _) async => result);
+      expect(result['sourceId'], track.sourceId);
+      expect(
+        session.remainingBudget,
+        greaterThan(const Duration(milliseconds: 250)),
+      );
+      expect(staged, isNotNull);
+      for (var i = 0; i < 20 && await staged!.exists(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(await staged!.exists(), false);
+      probe.complete(null);
+      expect(sources.diagnostics.report(), contains('"timeout"'));
+    },
+  );
+
+  for (final (provider, prefix) in [
+    ('tidal-web', 'tidal'),
+    ('qobuz-web', 'qobuz'),
+  ]) {
+    for (final outcome in [
+      'grouped',
+      'discovered',
+      'wrong-prefix',
+      'wrong-number',
+    ]) {
+      test(
+        'quality playback compares and stages $provider numeric media IDs: $outcome',
+        () async {
+          const number = '12345';
+          final catalogId = '$prefix:$number';
+          final wrongPrefix = prefix == 'tidal' ? 'qobuz' : 'tidal';
+          sources.extensions = [
+            MornyeExtension(extension('soundcloud')),
+            MornyeExtension(extension(provider)),
+          ];
+          await sources.choose(
+            audio: provider,
+            quality: StreamingQuality.veryHigh,
+          );
+          final original = groupedQualityRecording();
+          final alternate = SourceReference(
+            sourceId: 'mornye:$provider',
+            trackId: catalogId,
+            isrc: original.isrc,
+            catalogMetadata: original.catalogMetadata,
+          );
+          final track = original.withAlternates(
+            outcome == 'grouped' ? [alternate] : [],
+          );
+          final matches = outcome == 'grouped' || outcome == 'discovered';
+          var resolveCalls = 0;
+          var downloadCalls = 0;
+          operation = (request) async {
+            if (request['id'] == 'soundcloud') {
+              expect(request['method'], 'hyperstreamResolve');
+              return {
+                'url': 'https://media.example.test/original',
+                'bitrate_kbps': 160,
+              };
+            }
+            switch (request['method']) {
+              case 'checkAvailability':
+                expect(outcome, isNot('grouped'));
+                return {'available': true, 'track_id': 12345};
+              case 'getTrack':
+                expect(request['args'], [
+                  outcome == 'grouped' ? catalogId : number,
+                ]);
+                return qualityTrackDetails(
+                  provider,
+                  overrideId: switch (outcome) {
+                    'wrong-prefix' => '$wrongPrefix:$number',
+                    'wrong-number' => '$prefix:12346',
+                    _ => catalogId,
+                  },
+                );
+              case 'hyperstreamResolve':
+                resolveCalls++;
+                expect(request['args'].first, number);
+                return {'prepare': true};
+              case 'hyperstreamDownload':
+                downloadCalls++;
+                expect(request['args'].first, number);
+                final file = await File('${request['directory']}/media.flac')
+                    .writeAsBytes([7, 8, 9]);
+                return {'success': true, 'file_path': file.path};
+            }
+            return null;
+          };
+          final session = MornyeAcquisition(
+            sources,
+            probeAudio: (_, sourceId) async =>
+                SourcePlaybackInfo(sourceId: sourceId, codec: 'flac'),
+          ).playback(track, Completer<void>().future);
+          final sourceId = await session.next((result, prepare, _) async {
+            if (result['prepare'] == true) {
+              final file = await prepare();
+              try {
+                expect(await file.file.readAsBytes(), [7, 8, 9]);
+                expect(identical(await prepare(), file), true);
+              } finally {
+                await file.dispose();
+              }
+            }
+            return result['sourceId'];
+          });
+          expect(sourceId, matches ? alternate.sourceId : original.sourceId);
+          expect(resolveCalls, matches ? 1 : 0);
+          expect(downloadCalls, matches ? 1 : 0);
+          expect(alternate.identity, 'mornye:$provider/$catalogId');
+          final diagnostics = sources.diagnostics;
+          expect(
+            diagnostics.recording(alternate.sourceId, catalogId),
+            diagnostics.recording(alternate.sourceId, number),
+          );
+          expect(
+            diagnostics.recording(alternate.sourceId, '$wrongPrefix:$number'),
+            isNot(diagnostics.recording(alternate.sourceId, number)),
+          );
+          expect(diagnostics.report(), isNot(contains(catalogId)));
+        },
+      );
+    }
+  }
+
   for (final status in [404, 429]) {
     test(
       'grouped Auto playback restores stable IDs and falls back after $status',
@@ -1456,7 +1944,11 @@ void main() {
                   ? {'url': 'https://media.example.test/original'}
                   : {'success': false, 'error_message': 'HTTP 404'};
             case ('tidal-web', 'getTrack'):
-              return {..._searchRecording, 'isrc': code};
+              return {
+                ..._searchRecording,
+                'id': 'tidal-web-recording',
+                'isrc': code,
+              };
             case ('tidal-web', 'hyperstreamResolve'):
               return {'success': false, 'error_message': failure};
             case ('ytmusic-spotiflac', 'getTrack'):

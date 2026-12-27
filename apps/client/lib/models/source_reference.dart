@@ -1,9 +1,23 @@
+import 'dart:convert';
+
 typedef CatalogMetadata = ({String title, String artist, int durationMs});
 
 String? recordingCode(Object? raw) {
   if (raw is! String) return null;
   final code = raw.toUpperCase().trim().replaceAll('-', '');
   return RegExp(r'^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$').hasMatch(code) ? code : null;
+}
+
+/// Converts a provider's catalog ID to the ID accepted by its media API.
+String providerMediaId(String extensionId, String trackId) {
+  final prefix = switch (extensionId) {
+    'tidal-web' => 'tidal:',
+    'qobuz-web' => 'qobuz:',
+    _ => null,
+  };
+  if (prefix == null || !trackId.startsWith(prefix)) return trackId;
+  final id = trackId.substring(prefix.length);
+  return RegExp(r'^[0-9]{1,64}$').stringMatch(id) == id ? id : trackId;
 }
 
 bool sameCatalogRecording(CatalogMetadata? a, CatalogMetadata? b) {
@@ -74,6 +88,24 @@ class SourceReference {
 
   String get identity => '$sourceId/$trackId';
 
+  /// In-memory playback key based on the recording facts used for matching.
+  String get playbackSelectionKey => jsonEncode([
+    _recordingFacts(this),
+    for (final alternate in alternates) _recordingFacts(alternate),
+  ]);
+
+  static List<Object?> _recordingFacts(SourceReference track) => [
+    track.sourceId,
+    track.trackId,
+    track.available,
+    track.isrc,
+    if (track.catalogMetadata case final metadata?) ...[
+      metadata.title,
+      metadata.artist,
+      metadata.durationMs,
+    ],
+  ];
+
   Map<String, Object?> toJson() => {
     'sourceId': sourceId,
     'trackId': trackId,
@@ -90,9 +122,13 @@ class SourceReference {
     'available': available,
   };
 
-  static bool _persistableSource(String source, String track) =>
-      RegExp(r'^mornye:[a-z0-9-]{1,50}$').hasMatch(source) &&
-      RegExp(r'^[a-zA-Z0-9_-]{1,180}$').hasMatch(track);
+  static bool _persistableSource(String source, String track) {
+    if (RegExp(r'^mornye:[a-z0-9-]{1,50}$').stringMatch(source) != source) {
+      return false;
+    }
+    final mediaId = providerMediaId(source.substring('mornye:'.length), track);
+    return RegExp(r'^[a-zA-Z0-9_-]{1,180}$').stringMatch(mediaId) == mediaId;
+  }
 
   factory SourceReference.fromJson(
     Map<String, dynamic> data, {
@@ -153,12 +189,16 @@ class SourcePlaybackInfo {
     this.codec,
     this.bitRate,
     this.bitRateEstimated = false,
+    this.streamBitRateBps,
   });
   final String sourceId;
   final String? format;
   final String? codec;
   final int? bitRate;
   final bool bitRateEstimated;
+
+  /// Exact audio-stream rate when measured separately from the container.
+  final int? streamBitRateBps;
 
   String get label => [
     musicSourceName(sourceId),
