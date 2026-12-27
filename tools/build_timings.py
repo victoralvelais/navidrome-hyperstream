@@ -24,6 +24,7 @@ JOB_LANES = {
 }
 CRITICAL_STEPS = {
     'Set up Flutter',
+    'Retry Flutter setup',
     'Set up the pinned extension runtime compiler',
     'Restore and save Cargo crate downloads',
     'Restore and save compiled Rust targets',

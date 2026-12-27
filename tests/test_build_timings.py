@@ -74,6 +74,15 @@ class BuildTimingsTests(unittest.TestCase):
         self.assertEqual(windows['duration_seconds'], 308)
         self.assertIn('Analyze and test | success | 60s', format_report(report))
 
+    def test_retry_time_is_visible_even_when_setup_recovers(self):
+        checks = job(1, CHECKS, 'macos-26-intel', 10, 220, steps=[
+            step('Set up Flutter', 11, 140, conclusion='failure'),
+            step('Retry Flutter setup', 140, 200),
+        ])
+        steps = summarize(run(benchmark=True), [checks])['jobs'][0]['critical_steps']
+        self.assertEqual([(s['name'], s['duration_seconds']) for s in steps],
+                         [('Set up Flutter', 129), ('Retry Flutter setup', 60)])
+
     def test_cold_and_warm_benchmarks_sum_overlapping_mac_lanes(self):
         for signal, other in [('miss', 'hit'), ('hit', 'miss')]:
             with self.subTest(signal=signal):
