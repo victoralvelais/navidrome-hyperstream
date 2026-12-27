@@ -261,7 +261,7 @@ def wait_for_run(api, run_id, timeout):
     raise ReleaseError(f'Timed out waiting. Resume with: python tools/release.py fetch --run-id {run_id}')
 
 
-def build(api, ref, timeout, *, intel_mac=False):
+def build(api, ref, timeout, *, intel_mac=False, parallel_checks=False):
     if ref not in (None, RELEASE_BRANCH) or git('branch', '--show-current') != RELEASE_BRANCH:
         raise ReleaseError(f'Official releases must be built from the {RELEASE_BRANCH} branch.')
     if git('status', '--porcelain'):
@@ -274,6 +274,8 @@ def build(api, ref, timeout, *, intel_mac=False):
     inputs = {'check_simulator': False, 'request_id': request_id, 'expected_sha': commit}
     if intel_mac:
         inputs['intel_mac'] = True
+    if parallel_checks:
+        inputs['parallel_checks'] = True
     details = api.request(f'/actions/workflows/{WORKFLOW}/dispatches', {
         'ref': RELEASE_BRANCH, 'return_run_details': True, 'inputs': inputs,
     })
@@ -304,6 +306,8 @@ def main():
     build_parser = sub.add_parser('build', help='Build both platforms in Actions, wait, and download.')
     build_parser.add_argument('--ref', choices=[RELEASE_BRANCH], help='Official release branch.')
     build_parser.add_argument('--intel-mac', action='store_true', help='Use an Intel macOS runner for the iOS job.')
+    build_parser.add_argument('--parallel-checks', action='store_true',
+                              help='Run macOS checks and the device build on two runners in parallel.')
     build_parser.add_argument('--timeout', type=int, default=50, help='Maximum wait in minutes.')
     fetch_parser = sub.add_parser('fetch', help='Download an existing successful release without rebuilding.')
     selection = fetch_parser.add_mutually_exclusive_group(required=True)
@@ -313,7 +317,8 @@ def main():
     repository = repository_from_remote(git('remote', 'get-url', 'origin'))
     api = GitHub(repository, github_token(repository))
     if args.command == 'build':
-        run = build(api, args.ref, args.timeout, intel_mac=args.intel_mac)
+        run = build(api, args.ref, args.timeout, intel_mac=args.intel_mac,
+                    parallel_checks=args.parallel_checks)
     elif args.run_id is not None:
         run = wait_for_run(api, args.run_id, 50)
     else:

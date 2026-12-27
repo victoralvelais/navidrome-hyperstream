@@ -1,0 +1,40 @@
+name: Build benchmark
+run-name: Benchmark ${{ inputs.intel_mac && 'Intel' || 'Apple Silicon' }} ${{ inputs.request_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full main commit SHA to benchmark
+        type: string
+        required: true
+      request_id:
+        description: Optional benchmark identifier
+        type: string
+        default: ''
+      check_simulator:
+        description: Run the experimental iOS simulator startup check (slower)
+        type: boolean
+        default: false
+      intel_mac:
+        description: Use an Intel macOS runner for the iOS job
+        type: boolean
+        default: false
+      parallel_checks:
+        description: Run macOS tests alongside the device build on a second runner
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    uses: ./.github/workflows/ios-sideload.yml
+    with:
+      expected_sha: ${{ inputs.expected_sha }}
+      request_id: ${{ inputs.request_id }}
+      check_simulator: ${{ inputs.check_simulator }}
+      intel_mac: ${{ inputs.intel_mac }}
+      parallel_checks: ${{ inputs.parallel_checks }}
+      benchmark: true

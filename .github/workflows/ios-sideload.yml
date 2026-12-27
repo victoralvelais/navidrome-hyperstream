@@ -21,12 +21,42 @@ on:
         description: Use an Intel macOS runner for the iOS job
         type: boolean
         default: false
+      parallel_checks:
+        description: Run macOS tests alongside the device build on a second runner
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      expected_sha:
+        description: Full commit SHA to release from main
+        type: string
+        required: true
+      request_id:
+        description: Optional identifier supplied by the local release command
+        type: string
+        default: ''
+      check_simulator:
+        description: Run the experimental iOS simulator startup check (slower)
+        type: boolean
+        default: false
+      intel_mac:
+        description: Use an Intel macOS runner for the iOS job
+        type: boolean
+        default: false
+      parallel_checks:
+        description: Run macOS tests alongside the device build on a second runner
+        type: boolean
+        default: false
+      benchmark:
+        description: Isolate artifacts and concurrency for a benchmark run
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ios-sideload-${{ github.ref }}-${{ inputs.expected_sha == github.sha && 'release' || github.run_id }}
+  group: ${{ inputs.benchmark && format('benchmark-{0}', github.run_id) || 'ios-sideload' }}-${{ github.ref }}-${{ inputs.expected_sha == github.sha && 'release' || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -46,7 +76,11 @@ jobs:
 
   build:
     needs: release-source
-    name: Unsigned iPhone and iPad release
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(inputs.parallel_checks && '["device","checks"]' || '["device"]') }}
+    name: ${{ matrix.lane == 'device' && 'Unsigned iPhone and iPad release' || 'macOS release checks' }}
     runs-on: ${{ inputs.intel_mac && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: ${{ inputs.intel_mac && 75 || 45 }}
     defaults:
@@ -57,6 +91,8 @@ jobs:
       FLUTTER_VERSION: '3.47.9'
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       CI: 'true'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
 
     steps:
       - name: Check out source
@@ -78,19 +114,71 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
+      - name: Identify Rust build inputs
+        id: rust_inputs
+        run: |
+          # Use installed tools so custom and hosted images both identify their ABI.
+          {
+            sw_vers -buildVersion
+            xcodebuild -version
+            for sdk in macosx iphoneos iphonesimulator; do
+              xcrun --sdk "$sdk" --show-sdk-build-version
+            done
+            xcrun clang --version
+          } > "$RUNNER_TEMP/rust-platform.txt"
+          tools_stamp=$(shasum -a 256 "$RUNNER_TEMP/rust-platform.txt" | cut -d' ' -f1)
+          echo "image=$tools_stamp" >> "$GITHUB_OUTPUT"
+          source_tree=$(git rev-parse HEAD:apps/client/packages/external_host)
+          echo "source=$source_tree" >> "$GITHUB_OUTPUT"
+
+      - name: Restore and save Cargo crate downloads
+        id: crates
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cargo/registry/cache
+          key: cargo-crates-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/client/packages/external_host/rust/Cargo.lock') }}
+
+      - name: Restore and save compiled Rust targets
+        id: targets
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: apps/client/packages/external_host/rust/target
+          key: rust-v1-${{ steps.rust_inputs.outputs.image }}-${{ runner.arch }}-${{ matrix.lane }}-${{ inputs.parallel_checks }}-${{ inputs.check_simulator }}-${{ steps.rust_inputs.outputs.source }}-${{ hashFiles('.github/workflows/ios-sideload.yml') }}
+
+      - name: Cargo downloads cache hit
+        if: steps.crates.outputs.cache-hit == 'true'
+        run: echo "Cargo downloads cache hit."
+
+      - name: Cargo downloads cache miss
+        if: steps.crates.outputs.cache-hit != 'true'
+        run: echo "Cargo downloads cache miss."
+
+      - name: Compiled Rust cache hit
+        if: steps.targets.outputs.cache-hit == 'true'
+        run: echo "Compiled Rust cache hit."
+
+      - name: Compiled Rust cache miss
+        if: steps.targets.outputs.cache-hit != 'true'
+        run: echo "Compiled Rust cache miss."
+
       - name: Set up the pinned extension runtime compiler
         run: |
           rustup toolchain install 1.99.0 --profile minimal
           rustup target add --toolchain 1.99.0 aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
-          cargo +1.99.0 test --locked --manifest-path packages/external_host/rust/Cargo.toml
+
+      - name: Test the extension runtime
+        if: ${{ !inputs.parallel_checks || matrix.lane == 'checks' }}
+        run: cargo +1.99.0 test --locked --manifest-path packages/external_host/rust/Cargo.toml
 
       - name: Restore locked dependencies
         run: flutter pub get --enforce-lockfile
 
       - name: Check Dart formatting
+        if: ${{ !inputs.parallel_checks || matrix.lane == 'checks' }}
         run: dart format --output=none --set-exit-if-changed lib test integration_test test_driver
 
       - name: Analyze and test
+        if: ${{ !inputs.parallel_checks || matrix.lane == 'checks' }}
         run: |
           flutter analyze --no-pub
           if [[ "$RUNNER_ARCH" == X64 ]]; then
@@ -112,6 +200,7 @@ jobs:
           flutter test --no-pub
 
       - name: Verify native artwork conversion without Flutter rendering
+        if: ${{ !inputs.parallel_checks || matrix.lane == 'checks' }}
         run: |
           mkdir -p build/ci
           xcrun --sdk macosx swiftc -parse-as-library \
@@ -121,6 +210,7 @@ jobs:
           build/ci/check-system-artwork
 
       - name: Verify native audio share representations
+        if: ${{ !inputs.parallel_checks || matrix.lane == 'checks' }}
         timeout-minutes: 2
         run: |
           xcrun --sdk macosx swiftc -parse-as-library \
@@ -130,11 +220,13 @@ jobs:
           build/ci/check-audio-share
 
       - name: Verify Windows queue traversal helper
+        if: ${{ !inputs.parallel_checks || matrix.lane == 'checks' }}
         run: |
           c++ -std=c++17 ../../tools/check_playback_queue.cpp -o build/ci/check-playback-queue
           build/ci/check-playback-queue
 
       - name: Build for physical iPhones and iPads
+        if: matrix.lane == 'device'
         # Release mode supports launching from the home screen without a debugger.
         # Flutter manages this project's Swift Package Manager dependencies.
         run: |
@@ -146,7 +238,7 @@ jobs:
             --build-number="$GITHUB_RUN_NUMBER" 2>&1 | tee build/ci/ios-build.log
 
       - name: Verify camera timing and both tempo exports
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (!inputs.parallel_checks || matrix.lane == 'checks') }}
         timeout-minutes: 5
         run: |
           mkdir -p build/ci
@@ -157,6 +249,7 @@ jobs:
           build/ci/check-camera-export
 
       - name: Package unsigned IPA
+        if: matrix.lane == 'device'
         id: package_ios
         run: |
           bash ../../tools/package_ios.sh \
@@ -173,7 +266,7 @@ jobs:
 
       - name: Launch app in iOS simulator
         id: simulator
-        if: ${{ inputs.check_simulator }}
+        if: ${{ matrix.lane == 'device' && inputs.check_simulator }}
         timeout-minutes: 22
         run: bash ../../tools/check_ios_startup.sh
 
@@ -183,30 +276,30 @@ jobs:
         if: ${{ !cancelled() && steps.package_ios.outcome == 'success' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: hyperstream-ios-unsigned-${{ github.run_number }}-${{ github.run_attempt }}
+          name: ${{ inputs.benchmark && 'benchmark-' || '' }}hyperstream-ios-unsigned-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             apps/client/build/ci/hyperstream-ios-unsigned.ipa
             apps/client/build/ci/hyperstream-ios-unsigned.ipa.sha256
             apps/client/build/ci/build-info.txt
             apps/client/build/ci/release-manifest.json
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ inputs.benchmark && 1 || 7 }}
           compression-level: 0
 
       - name: Upload native build log
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.lane == 'device' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: ios-build-log-${{ github.run_number }}-${{ github.run_attempt }}
+          name: ${{ inputs.benchmark && 'benchmark-' || '' }}ios-build-log-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             apps/client/build/ci/ios-build.log
             apps/client/build/ci/ios-startup*.log
             apps/client/build/ci/ios-startup.png
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: ${{ inputs.benchmark && 1 || 7 }}
 
       - name: Explain the artifact
-        if: ${{ !cancelled() && steps.package_ios.outcome == 'success' }}
+        if: ${{ !inputs.benchmark && !cancelled() && steps.package_ios.outcome == 'success' }}
         env:
           SIMULATOR_RESULT: ${{ steps.simulator.outcome }}
         run: |
@@ -292,7 +385,7 @@ jobs:
 
       - name: Check release tooling
         working-directory: .
-        run: python -m unittest tests.test_release_tools tests.test_ios_startup -v
+        run: python -m unittest tests.test_release_tools tests.test_ios_startup tests.test_build_timings -v
 
       - name: Verify encrypted SMB transfers
         timeout-minutes: 5
@@ -343,8 +436,8 @@ jobs:
       - name: Upload Windows package
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: hyperstream-windows-x64-${{ github.run_number }}-${{ github.run_attempt }}
+          name: ${{ inputs.benchmark && 'benchmark-' || '' }}hyperstream-windows-x64-${{ github.run_number }}-${{ github.run_attempt }}
           path: apps/client/build/ci/windows/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ inputs.benchmark && 1 || 7 }}
           compression-level: 0

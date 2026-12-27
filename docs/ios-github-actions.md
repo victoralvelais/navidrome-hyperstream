@@ -51,6 +51,28 @@ pool lacks capacity, dispatch from the same clean, pushed `main` commit with
 `intel_mac`. The Intel runner uses the same pinned Xcode and builds the same
 ARM64 device IPA.
 
+Use `python tools/release.py build --parallel-checks` to run the macOS checks
+and device build concurrently. Add `--intel-mac` to use two Intel runners.
+Without the parallel option one Mac does both tasks. All required jobs must
+succeed before the release helper accepts either package. The optional
+simulator check stays on the device build runner.
+
+For measurements, dispatch [Build benchmark](../.github/workflows/build-benchmark.yml)
+on `main` with the full pushed SHA. Choose the architecture and check
+`parallel_checks` to test two Macs. Repeat on the same SHA and inspect the
+actual cache results. A second run can miss if the host toolchain changed.
+The benchmark invokes the same workflow but has its own concurrency group,
+one-day artifacts with a `benchmark-` prefix and no release delivery. Leave
+the version tag, local release record and delivered packages alone.
+
+```powershell
+python tools/build_timings.py 52053713664
+```
+
+Append additional run IDs to compare runs, or pass `--json` for seconds.
+Compare elapsed time with the sum of the Mac job durations to distinguish
+waiting for the result from the amount of runner time used.
+
 Windows uses `windows-2022` with Visual Studio 2022. The current audio plugin's
 C++17 coroutine implementation fails with the newer Visual Studio 2026 toolchain
 on `windows-2025`; update and validate that native dependency before changing the

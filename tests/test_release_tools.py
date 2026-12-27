@@ -144,6 +144,12 @@ class ReleaseToolsTests(unittest.TestCase):
             self.assertFalse((self.root / 'releases/latest.json').exists())
             self.assertEqual(list((self.root / 'releases').iterdir()), [])
 
+    def test_successful_benchmark_cannot_be_published(self):
+        self.run['path'] = '.github/workflows/build-benchmark.yml'
+        with self.assertRaisesRegex(ReleaseError, 'different workflow'):
+            self.publish()
+        self.assertFalse((self.root / 'releases/latest.json').exists())
+
     def test_failed_run_cannot_replace_a_previous_latest(self):
         self.publish()
         pointer = self.root / 'releases/latest.json'
@@ -279,7 +285,12 @@ class ReleaseToolsTests(unittest.TestCase):
         api.request.assert_called_once_with('/git/ref/heads/main')
 
     def test_build_dispatch_pins_commit_and_rejects_mismatched_run(self):
-        for flags, runner_inputs in (([], {}), (['--intel-mac'], {'intel_mac': True})):
+        for flags, runner_inputs in (
+            ([], {}),
+            (['--intel-mac'], {'intel_mac': True}),
+            (['--parallel-checks'], {'parallel_checks': True}),
+            (['--intel-mac', '--parallel-checks'], {'intel_mac': True, 'parallel_checks': True}),
+        ):
             with self.subTest(flags=flags):
                 api = Mock(base='https://api.github.com/repos/owner/repo')
                 launched_run = {**self.run, 'head_sha': 'b' * 40}
