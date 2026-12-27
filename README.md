@@ -65,6 +65,11 @@ flutter run -d windows
 
 ## Release and open checks
 
+**0.72.1 build 108** is the latest verified delivery. For the next release,
+prefer `python tools/release.py build --intel-mac --parallel-checks`.
+[Build measurements](docs/build-measurements.md) include the cache results
+and Apple Silicon queue failures.
+
 Follow the [release guide](docs/ios-github-actions.md). Review and integrate
 the intended version into `main` and hand the full pushed SHA to a fresh Sol
 worker for release from a clean checkout. Verify artifacts, checksums and

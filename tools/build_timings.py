@@ -57,11 +57,12 @@ def seconds_between(start, end):
     return (end - start).total_seconds()
 
 
-def not_run(record):
-    return record.get('conclusion') == 'skipped' or (
-        record.get('conclusion') == 'cancelled'
-        and not record.get('runner_name')
-        and not record.get('steps')
+def cancelled_before_assignment(job):
+    return (
+        job.get('status') == 'completed'
+        and job.get('conclusion') == 'cancelled'
+        and not job.get('runner_name')
+        and not job.get('steps')
     )
 
 
@@ -115,23 +116,30 @@ def summarize(run, jobs):
     for job in jobs:
         platform, lane, architecture = job_identity(job)
         steps = job.get('steps') or []
-        skipped_or_unassigned = not_run(job)
-        job_seconds = None if skipped_or_unassigned else duration(job)
-        if job_seconds is not None:
-            job_ends.append(timestamp(job.get('completed_at')))
-        elif not skipped_or_unassigned:
-            complete_job_times = False
-        if platform == 'macos' and not skipped_or_unassigned:
-            mac_times.append(job_seconds)
+        skipped = job.get('conclusion') == 'skipped'
+        unassigned = cancelled_before_assignment(job)
+        job_end = timestamp(job.get('completed_at'))
+        job_seconds = None if unassigned else duration(job)
+        if not skipped:
+            if job_seconds is not None or (unassigned and job_end is not None):
+                job_ends.append(job_end)
+            else:
+                complete_job_times = False
         wait = None
-        if platform == 'macos' and not skipped_or_unassigned and (steps or job.get('runner_name')):
-            wait = seconds_between(preflight_end, timestamp(job.get('started_at')))
+        if platform == 'macos' and not skipped:
+            if unassigned:
+                wait = seconds_between(preflight_end, job_end)
+            else:
+                mac_times.append(job_seconds)
+                if steps or job.get('runner_name'):
+                    wait = seconds_between(preflight_end, timestamp(job.get('started_at')))
         records.append({
             'platform': platform,
             'lane': lane,
             'architecture': architecture,
             'status': job.get('status'),
             'conclusion': job.get('conclusion'),
+            'cancelled_before_assignment': unassigned,
             'duration_seconds': job_seconds,
             'post_preflight_wait_seconds': wait,
             'rust_cache': {key: cache_signal(steps, marker) for key, marker in CACHE_MARKERS.items()},
@@ -209,11 +217,15 @@ def format_report(report):
         lines.append('  Job times cover this attempt. Run creation predates the retry.')
     for job in report['jobs']:
         result = job['conclusion'] or job['status']
+        wait_label = 'Post-preflight wait'
+        if job['cancelled_before_assignment']:
+            result = 'cancelled before runner assignment'
+            wait_label += ' until cancellation'
         architecture = f" ({job['architecture']})" if job['architecture'] else ''
         line = (f"  {job['platform']}/{job['lane']}{architecture} | {result}"
                 f" | {display_seconds(job['duration_seconds'])}")
         if job['platform'] == 'macos':
-            line += f" | Post-preflight wait {display_seconds(job['post_preflight_wait_seconds'])}"
+            line += f" | {wait_label} {display_seconds(job['post_preflight_wait_seconds'])}"
         lines.append(line)
         for cache, signal in job['rust_cache'].items():
             if signal is not None:

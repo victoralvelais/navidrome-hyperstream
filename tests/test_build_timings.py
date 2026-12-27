@@ -142,6 +142,27 @@ class BuildTimingsTests(unittest.TestCase):
         self.assertEqual(report['jobs'][1]['post_preflight_wait_seconds'], 10)
         self.assertEqual(report['jobs'][2]['duration_seconds'], 35)
 
+    def test_unassigned_cancellation_extends_wall_time_without_using_mac_time(self):
+        for completed_at, elapsed, wait in [(921, 921, 901), (None, None, None)]:
+            with self.subTest(completed_at=completed_at):
+                jobs = [
+                    job(1, PREFLIGHT, 'ubuntu-latest', 8, 20),
+                    job(2, DEVICE, 'macos-26', None, completed_at,
+                        conclusion='cancelled', runner_name=None),
+                    job(3, CHECKS, 'macos-26', 23, 73),
+                    job(4, WINDOWS, 'windows-2022', 25, 330),
+                ]
+                report = summarize(run(conclusion='cancelled'), jobs)
+                self.assertEqual(report['elapsed_seconds'], elapsed)
+                self.assertEqual(report['combined_mac_runner_seconds'], 50)
+                device = report['jobs'][1]
+                self.assertTrue(device['cancelled_before_assignment'])
+                self.assertIsNone(device['duration_seconds'])
+                self.assertEqual(device['post_preflight_wait_seconds'], wait)
+                self.assertIn('cancelled before runner assignment', format_report(report))
+                if wait is not None:
+                    self.assertIn('Post-preflight wait until cancellation 901s', format_report(report))
+
     def test_cli_uses_attempt_scoped_paginated_reads(self):
         metadata = run(benchmark=True, run_attempt=2)
         api = Mock()
