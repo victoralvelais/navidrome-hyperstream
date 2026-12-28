@@ -261,7 +261,7 @@ def wait_for_run(api, run_id, timeout):
     raise ReleaseError(f'Timed out waiting. Resume with: python tools/release.py fetch --run-id {run_id}')
 
 
-def build(api, ref, timeout, *, intel_mac=False, parallel_checks=False):
+def build(api, ref, timeout, *, intel_mac=True, parallel_checks=True):
     if ref not in (None, RELEASE_BRANCH) or git('branch', '--show-current') != RELEASE_BRANCH:
         raise ReleaseError(f'Official releases must be built from the {RELEASE_BRANCH} branch.')
     if git('status', '--porcelain'):
@@ -271,11 +271,10 @@ def build(api, ref, timeout, *, intel_mac=False, parallel_checks=False):
     if remote['object']['sha'] != commit:
         raise ReleaseError('The selected GitHub ref does not match local HEAD. Push your commit first.')
     request_id = uuid.uuid4().hex[:12]
-    inputs = {'check_simulator': False, 'request_id': request_id, 'expected_sha': commit}
-    if intel_mac:
-        inputs['intel_mac'] = True
-    if parallel_checks:
-        inputs['parallel_checks'] = True
+    inputs = {
+        'check_simulator': False, 'request_id': request_id, 'expected_sha': commit,
+        'intel_mac': intel_mac, 'parallel_checks': parallel_checks,
+    }
     details = api.request(f'/actions/workflows/{WORKFLOW}/dispatches', {
         'ref': RELEASE_BRANCH, 'return_run_details': True, 'inputs': inputs,
     })
@@ -305,9 +304,17 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     build_parser = sub.add_parser('build', help='Build both platforms in Actions, wait, and download.')
     build_parser.add_argument('--ref', choices=[RELEASE_BRANCH], help='Official release branch.')
-    build_parser.add_argument('--intel-mac', action='store_true', help='Use an Intel macOS runner for the iOS job.')
-    build_parser.add_argument('--parallel-checks', action='store_true',
-                              help='Run macOS checks and the device build on two runners in parallel.')
+    runner = build_parser.add_mutually_exclusive_group()
+    runner.add_argument('--intel-mac', dest='intel_mac', action='store_true',
+                        help='Use Intel macOS runners (default).')
+    runner.add_argument('--apple-silicon', dest='intel_mac', action='store_false',
+                        help='Use Apple Silicon macOS runners.')
+    checks = build_parser.add_mutually_exclusive_group()
+    checks.add_argument('--parallel-checks', dest='parallel_checks', action='store_true',
+                        help='Run macOS checks and the device build on two runners in parallel (default).')
+    checks.add_argument('--serial-checks', dest='parallel_checks', action='store_false',
+                        help='Run macOS checks and the device build on one runner.')
+    build_parser.set_defaults(intel_mac=True, parallel_checks=True)
     build_parser.add_argument('--timeout', type=int, default=50, help='Maximum wait in minutes.')
     fetch_parser = sub.add_parser('fetch', help='Download an existing successful release without rebuilding.')
     selection = fetch_parser.add_mutually_exclusive_group(required=True)

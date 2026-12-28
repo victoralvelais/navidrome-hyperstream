@@ -40,26 +40,26 @@ python tools/release.py build
 ```
 
 The command checks that local HEAD matches pushed `main`, dispatches **Build
-app releases**, waits for both jobs, downloads their artifacts, and validates their
+app releases**, waits for all jobs, downloads both artifacts, and validates their
 commit, versions, checksums, and bundle contents before publishing them locally.
 It does not commit or push source for you. Python 3.11+ and Git are enough on the
 downloading PC; Flutter, Xcode, and Visual Studio run on the hosted builders.
 
-The iOS job uses the Apple Silicon `macos-26` runner by default. If its runner
-pool lacks capacity, dispatch from the same clean, pushed `main` commit with
-`python tools/release.py build --intel-mac`. In the manual workflow form, select
-`intel_mac`. The Intel runner uses the same pinned Xcode and builds the same
-ARM64 device IPA.
-
-Use `python tools/release.py build --parallel-checks` to run the macOS checks
-and device build concurrently. Add `--intel-mac` to use two Intel runners.
-Without the parallel option one Mac does both tasks. All required jobs must
-succeed before the release helper accepts either package. The optional
+By default, two Intel Macs (`macos-26-intel`) run the device build and macOS
+checks in parallel. Windows builds alongside them. The release helper waits
+for every required job to pass before accepting the packages. The optional
 simulator check stays on the device build runner.
 
+Add `--serial-checks` to use one Mac or `--apple-silicon` to select `macos-26`.
+Combine them for one Apple Silicon Mac. Both architectures use the same pinned
+Xcode and produce an ARM64 device IPA. The original `--intel-mac` and
+`--parallel-checks` flags remain valid. In the GitHub form, `intel_mac` and
+`parallel_checks` start checked. Clear either box to change that setting.
+See [build measurements](build-measurements.md) for timings and queue delays.
+
 For measurements, dispatch [Build benchmark](../.github/workflows/build-benchmark.yml)
-on `main` with the full pushed SHA. Choose the architecture and check
-`parallel_checks` to test two Macs. Repeat on the same SHA and inspect the
+on `main` with the full pushed SHA. The benchmark uses the same defaults.
+Repeat on the same SHA and inspect the
 actual cache results. A second run can miss if the host toolchain changed.
 The benchmark invokes the same workflow but has its own concurrency group,
 one-day artifacts with a `benchmark-` prefix and no release delivery. Leave
@@ -213,9 +213,9 @@ the disposable Python library, environment files, and signing credentials. Keep
 1. Open the repository's **Actions** tab.
 2. Select **Build app releases**, then **Run workflow**.
 3. Select `main`, enter the full SHA of the reviewed commit on `main` in
-   **expected_sha**, and start the run.
-4. Follow the job's individual steps. The first run also downloads Flutter and
-   dependencies; later runs can reuse the SDK/package cache.
+   **expected_sha**, leave both Intel and parallel options checked, and start the run.
+4. Follow the build and check jobs. Later runs can reuse cached Flutter,
+   package downloads and compiled Rust targets.
 5. When successful, download `hyperstream-ios-unsigned-RUN-ATTEMPT` under
    **Artifacts** on the run's summary page.
 6. Extract the downloaded ZIP. The installable input is the **`.ipa` inside**;
@@ -240,17 +240,17 @@ commit, workflow run, and tool versions. You can compare the downloaded IPA usin
 | --- | --- |
 | Checkout | Fetch the selected source revision with read-only repository permissions. |
 | Flutter setup | Install/cache Flutter 3.47.9, matching the Windows prototype. |
-| Tool check | Select Xcode 26.6 on the standard `macos-26` runner and print versions. |
+| Tool check | Select Xcode 26.6 on each Mac and print versions. |
 | Dependencies | Restore the committed Dart lockfile; fail if it needs changes. |
 | Format, analyze, test | Run the same Dart checks and unit/widget tests used locally. |
 | Native build | Build an unsigned release for physical iPhones and iPads. |
 | Package | Check the device platform/arm64 executable, preserve the bundle structure, create `Payload/Runner.app` in an IPA, and check archive integrity. |
 | Upload | Save the IPA, checksum, build information, and native compiler log. |
 
-The three actions are pinned to exact commits. The workflow specifies the Flutter
+The workflow pins actions to exact commits. The workflow specifies the Flutter
 version and Xcode path explicitly; update them deliberately when upgrading tools.
 GitHub runner images still receive updates. If the pinned Xcode is removed, select
-a supported version from the [macOS runner inventory](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md)
+a supported version from the [macOS runner inventory](https://github.com/actions/runner-images/tree/main/images/macos)
 and validate a fresh build. The Flutter version must satisfy the Dart SDK constraint
 in `apps/client/pubspec.yaml`.
 

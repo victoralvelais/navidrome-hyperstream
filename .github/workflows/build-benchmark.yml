@@ -17,9 +17,9 @@ on:
         type: boolean
         default: false
       intel_mac:
-        description: Use an Intel macOS runner for the iOS job
+        description: Use Intel Macs for the device build and checks
         type: boolean
-        default: false
+        default: true
       parallel_checks:
         description: Run macOS tests alongside the device build on a second runner
         type: boolean

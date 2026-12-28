@@ -65,8 +65,9 @@ flutter run -d windows
 
 ## Release and open checks
 
-**0.72.1 build 108** is the latest verified delivery. For the next release,
-prefer `python tools/release.py build --intel-mac --parallel-checks`.
+**0.72.1 build 108** is the latest verified delivery. The release command
+`python tools/release.py build` runs the iOS build and checks in parallel
+on two Intel Macs. Use `--serial-checks` for one Mac.
 [Build measurements](docs/build-measurements.md) include the cache results
 and Apple Silicon queue failures.
 

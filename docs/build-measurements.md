@@ -1,9 +1,9 @@
 # HyperStream build measurements, December 27, 2026
 
 The fastest run finished both builds and all required checks in **16m 42s**.
-For the next release, use `python tools/release.py build --intel-mac --parallel-checks`
-from a clean, pushed `main` checkout with the next release version. Both Mac
-jobs and Windows must pass. Omit `--parallel-checks` if only one Mac is available.
+Use `python tools/release.py build` from a clean, pushed `main` checkout with
+the next release version. The default now matches the parallel Intel runs
+below. Both Mac jobs and Windows must pass. Add `--serial-checks` to use one Mac.
 
 ## Results
 

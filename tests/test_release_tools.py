@@ -285,11 +285,15 @@ class ReleaseToolsTests(unittest.TestCase):
         api.request.assert_called_once_with('/git/ref/heads/main')
 
     def test_build_dispatch_pins_commit_and_rejects_mismatched_run(self):
-        for flags, runner_inputs in (
-            ([], {}),
-            (['--intel-mac'], {'intel_mac': True}),
-            (['--parallel-checks'], {'parallel_checks': True}),
-            (['--intel-mac', '--parallel-checks'], {'intel_mac': True, 'parallel_checks': True}),
+        for flags, intel_mac, parallel_checks in (
+            (None, True, True),
+            ([], True, True),
+            (['--intel-mac'], True, True),
+            (['--parallel-checks'], True, True),
+            (['--intel-mac', '--parallel-checks'], True, True),
+            (['--apple-silicon'], False, True),
+            (['--serial-checks'], True, False),
+            (['--apple-silicon', '--serial-checks'], False, False),
         ):
             with self.subTest(flags=flags):
                 api = Mock(base='https://api.github.com/repos/owner/repo')
@@ -302,9 +306,13 @@ class ReleaseToolsTests(unittest.TestCase):
                 with patch('tools.release.git', side_effect=self.local_git), \
                         patch('tools.release.github_token', return_value='test-token'), \
                         patch('tools.release.GitHub', return_value=api), \
-                        patch('sys.argv', ['release.py', 'build', *flags]), contextlib.redirect_stdout(io.StringIO()):
+                        patch('sys.argv', ['release.py', 'build', *(flags or [])]), \
+                        contextlib.redirect_stdout(io.StringIO()):
                     with self.assertRaisesRegex(ReleaseError, 'SHA|commit'):
-                        main()
+                        if flags is None:
+                            build(api, None, 50)
+                        else:
+                            main()
                 dispatch_path, payload = api.request.call_args_list[1].args
                 self.assertEqual(dispatch_path, '/actions/workflows/ios-sideload.yml/dispatches')
                 self.assertEqual(payload['ref'], 'main')
@@ -312,9 +320,20 @@ class ReleaseToolsTests(unittest.TestCase):
                     'check_simulator': False,
                     'request_id': payload['inputs']['request_id'],
                     'expected_sha': self.run['head_sha'],
-                    **runner_inputs,
+                    'intel_mac': intel_mac,
+                    'parallel_checks': parallel_checks,
                 })
                 self.assertEqual(api.request.call_count, 3)
+
+    def test_build_rejects_conflicting_release_flags(self):
+        for flags in (('--intel-mac', '--apple-silicon'), ('--parallel-checks', '--serial-checks')):
+            with self.subTest(flags=flags), patch('sys.argv', ['release.py', 'build', *flags]), \
+                    patch('tools.release.git') as local_git, contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as error:
+                    main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn('not allowed with argument', stderr.getvalue())
+                local_git.assert_not_called()
 
     def fetch(self, argument, *values, schema=2, candidates=None):
         api = Mock()
