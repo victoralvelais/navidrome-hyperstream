@@ -18,7 +18,6 @@ Qobuz, Tidal, Amazon Music and Deezer. All seven remote providers install
 compatible stable minor and patch updates automatically. Only major upgrades
 await review. Existing installations keep their provider identities.
 New secure installations can share verification when the gateway allows it.
-The previous delivery was 0.72.0 build 107.
 
 **0.72.1** checks the audio prepared by Tidal and Qobuz before playback.
 Grouped search results distinguish catalog entries from audio sources.
@@ -65,7 +64,9 @@ flutter run -d windows
 
 ## Release and open checks
 
-**0.72.1 build 108** is the latest verified delivery. The release command
+[**0.72.2 build 109**](https://github.com/victoralvelais/navidrome-hyperstream/actions/runs/52477831169)
+is the latest verified delivery. It uses the same app code as 0.72.1 build 108.
+The release command
 `python tools/release.py build` runs the iOS build and checks in parallel
 on two Intel Macs. Use `--serial-checks` for one Mac.
 [Build measurements](docs/build-measurements.md) include the cache results
